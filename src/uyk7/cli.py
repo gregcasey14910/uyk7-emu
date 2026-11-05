@@ -7,9 +7,16 @@ from .cpu import CPU, IllegalInstruction
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="uyk7", description="AN/UYK-7 CPU emulator")
+    parser.add_argument("--gui", action="store_true", help="open the CPU register visualization")
     parser.add_argument("--steps", type=int, default=None, help="maximum instructions to run")
     parser.add_argument("--start", type=lambda s: int(s, 8), default=0, help="start address (octal)")
     args = parser.parse_args(argv)
+
+    if args.gui:
+        from .gui import main as gui_main
+
+        gui_main()
+        return 0
 
     cpu = CPU()
     cpu.reset(args.start)

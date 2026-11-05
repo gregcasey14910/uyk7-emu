@@ -16,6 +16,7 @@ dev = ["pytest>=8", "ruff>=0.5"]
 
 [project.scripts]
 uyk7 = "uyk7.cli:main"
+uyk7-gui = "uyk7.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -5,19 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from . import isa
-from .memory import Memory
+from .isa import IllegalInstruction
+from .memory import Memory, MemoryError_
 from .word import MASK
 
-
-class IllegalInstruction(Exception):
-    pass
+__all__ = ["CPU", "IllegalInstruction", "Registers"]
 
 
 @dataclass
 class Registers:
-    a: list[int] = field(default_factory=lambda: [0] * 16)  # accumulators
-    b: list[int] = field(default_factory=lambda: [0] * 16)  # index/base registers
-    s: list[int] = field(default_factory=lambda: [0] * 16)  # base registers
+    a: list[int] = field(default_factory=lambda: [0] * 8)  # accumulators A0-A7
+    b: list[int] = field(default_factory=lambda: [0] * 8)  # index registers B0-B7 (B0 unused)
+    s: list[int] = field(default_factory=lambda: [0] * 8)  # base registers S0-S7
     p: int = 0  # program counter
 
 
@@ -123,16 +122,17 @@ class CPU:
             return
         pc = self.regs.p
         inst = isa.decode(self.fetch())
-        format_ii_handler = isa.FORMAT_II_DISPATCH.get((inst.f, inst.f2))
-        if format_ii_handler is not None:
-            format_ii_handler(self, inst)
-            self.cycles += 1
-            return
-        handler = isa.DISPATCH.get(inst.f)
+        handler = isa.FORMAT_II_DISPATCH.get((inst.f, inst.f2))
+        if handler is None:
+            handler = isa.DISPATCH.get(inst.f)
         if handler is None:
             self.halted = True
             raise IllegalInstruction(f"opcode {inst.f:o} at P={pc:o} (octal)")
-        handler(self, inst)
+        try:
+            handler(self, inst)
+        except (IllegalInstruction, MemoryError_) as error:
+            self.halted = True
+            raise IllegalInstruction(f"{error} at P={pc:o} (octal)") from error
         self.cycles += 1
 
     def run(self, max_steps: int | None = None) -> int:

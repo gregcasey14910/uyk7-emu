@@ -6,12 +6,29 @@ import tkinter as tk
 from tkinter import ttk
 
 from .cpu import CPU, IllegalInstruction
-from .isa import decode, disassemble, encode_format_i
-from .memory import Memory
+from .isa import ADDRESS_MASK, FORMAT_I_MNEMONICS, decode, disassemble, encode_format_i
+from .word import lower
+
+K_DESCRIPTIONS = {
+    1: "Y 15-0, sign extended",
+    2: "Y 31-16, sign extended",
+    3: "Y 31-0, whole word",
+    4: "Y 7-0, zero extended",
+    5: "Y 15-8, zero extended",
+    6: "Y 23-16, zero extended",
+    7: "Y 31-24, zero extended",
+}
+from .memory import Memory, MemoryError_
 
 
 class CPUWindow:
-    def __init__(self, root: tk.Tk, cpu: CPU | None = None) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        cpu: CPU | None = None,
+        blank: bool = False,
+        deposits: list[tuple[int, int]] | None = None,
+    ) -> None:
         self.root = root
         self.cpu = cpu or CPU(Memory(256))
         self.status_label: ttk.Label
@@ -38,7 +55,13 @@ class CPUWindow:
         root.minsize(1400, 720)
 
         self._build_layout()
-        self.load_demo()
+        if blank or deposits:
+            self.clear_all()
+            for address, word in deposits or []:
+                self.cpu.mem.write(address, word)
+            self.refresh()
+        else:
+            self.load_demo()
 
     def _build_layout(self) -> None:
         main = ttk.Frame(self.root, padding=12)
@@ -60,6 +83,20 @@ class CPUWindow:
         ttk.Button(controls, text="Reset + Load Demo", command=self.load_demo).pack(
             side=tk.LEFT, padx=(0, 6)
         )
+        ttk.Button(controls, text="Clear", command=self.clear_all).pack(
+            side=tk.LEFT, padx=(0, 18)
+        )
+        ttk.Label(controls, text="Addr (octal):").pack(side=tk.LEFT)
+        self.deposit_addr = tk.StringVar(value="0")
+        ttk.Entry(controls, textvariable=self.deposit_addr, width=8, font=("Consolas", 10)).pack(
+            side=tk.LEFT, padx=(4, 8)
+        )
+        ttk.Label(controls, text="Word (octal):").pack(side=tk.LEFT)
+        self.deposit_word = tk.StringVar(value="00000000000")
+        ttk.Entry(controls, textvariable=self.deposit_word, width=13, font=("Consolas", 10)).pack(
+            side=tk.LEFT, padx=(4, 6)
+        )
+        ttk.Button(controls, text="Deposit", command=self.deposit).pack(side=tk.LEFT)
 
         state = ttk.LabelFrame(main, text="Processor State", padding=8)
         state.pack(fill=tk.X, pady=(0, 10))
@@ -119,17 +156,17 @@ class CPUWindow:
         self.memory_tree.column("assembly", width=180, minwidth=180, anchor=tk.W)
         self.memory_tree.pack(fill=tk.BOTH, expand=True)
 
-        task_a = ttk.LabelFrame(task_panel, text="Accumulator A0-A15", padding=4)
+        task_a = ttk.LabelFrame(task_panel, text="Accumulator A0-A7", padding=4)
         task_a.pack(fill=tk.X)
-        task_b = ttk.LabelFrame(task_panel, text="Index B0-B15", padding=4)
+        task_b = ttk.LabelFrame(task_panel, text="Index B0-B7", padding=4)
         task_b.pack(fill=tk.X)
-        task_s = ttk.LabelFrame(task_panel, text="Base S0-S15", padding=4)
+        task_s = ttk.LabelFrame(task_panel, text="Base S0-S7", padding=4)
         task_s.pack(fill=tk.X)
-        interrupt_a = ttk.LabelFrame(interrupt_panel, text="Accumulator A0-A15", padding=4)
+        interrupt_a = ttk.LabelFrame(interrupt_panel, text="Accumulator A0-A7", padding=4)
         interrupt_a.pack(fill=tk.X)
-        interrupt_b = ttk.LabelFrame(interrupt_panel, text="Index B0-B15", padding=4)
+        interrupt_b = ttk.LabelFrame(interrupt_panel, text="Index B0-B7", padding=4)
         interrupt_b.pack(fill=tk.X)
-        interrupt_s = ttk.LabelFrame(interrupt_panel, text="Base S0-S15", padding=4)
+        interrupt_s = ttk.LabelFrame(interrupt_panel, text="Base S0-S7", padding=4)
         interrupt_s.pack(fill=tk.X)
 
         self.task_a_labels = self._add_register_bank(task_a, "A", 32)
@@ -147,12 +184,12 @@ class CPUWindow:
     ) -> list[ttk.Label]:
         labels: list[ttk.Label] = []
         octal_width = (bits_wide + 2) // 3
-        for index in range(16):
+        for index in range(8):
             row = index % 8
             column = index // 8
             panel = ttk.Frame(parent)
             panel.grid(row=row, column=column, sticky=tk.W, padx=6, pady=3)
-            ttk.Label(panel, text=f"{prefix}{index:02d}", width=7).pack(side=tk.LEFT)
+            ttk.Label(panel, text=f"{prefix}{index}", width=7).pack(side=tk.LEFT)
             value_label = ttk.Label(
                 panel,
                 text="0" * octal_width,
@@ -164,36 +201,49 @@ class CPUWindow:
         return labels
 
     def load_demo(self) -> None:
+        """Load a short Format I program exercising the k designators."""
         self.cpu = CPU(Memory(256))
-        opcodes = [
-            0o10, 0o11, 0o12, 0o13, 0o14, 0o15, 0o16, 0o17,
-            0o20, 0o22, 0o23, 0o24, 0o25, 0o26, 0o27,
-            0o30, 0o31, 0o32, 0o33, 0o34, 0o35, 0o36,
+        program = [
+            encode_format_i(0o10, a=0, k=0, y=5),          # LA  A0, =5
+            encode_format_i(0o10, a=1, k=3, y=0o50),       # LA  A1, 50 k3 (whole word)
+            encode_format_i(0o10, a=2, k=1, y=0o50),       # LA  A2, 50 k1 (lower half, SE)
+            encode_format_i(0o10, a=3, k=2, y=0o50),       # LA  A3, 50 k2 (upper half, SE)
+            encode_format_i(0o10, a=4, k=7, y=0o50),       # LA  A4, 50 k7 (top byte, ZE)
+            encode_format_i(0o14, a=0, k=0, y=3),          # AA  A0, =3
+            encode_format_i(0o15, a=0, k=3, y=0o51),       # LSUM A0, 51 k3 -> A1
+            encode_format_i(0o20, a=1, k=0, y=2),          # LB  B1, =2
+            encode_format_i(0o10, a=5, k=3, b=1, y=0o50),  # LA  A5, 50,B1 k3 (addr 52)
+            encode_format_i(0o24, a=0, k=3, y=0o60),       # SA  A0, 60 k3
+            encode_format_i(0o24, a=4, k=5, y=0o60),       # SA  A4, 60 k5 (byte 15-8)
+            encode_format_i(0o35, a=6, k=3, y=0o61),       # RI  A6, 61 k3
+            encode_format_i(0o44, a=0, k=0, y=8),          # C   A0, =10
         ]
-        demo_words = [opcodes[index % len(opcodes)] for index in range(55)]
-        for address, opcode in enumerate(demo_words):
-            operand = 40 + (address % 12)
-            a = 3 + (address % 8)
-            b = 5 if opcode == 0o11 else 0
-            target = operand
-            if opcode == 0o22:
-                target = min(address + 1, 54)
-            elif opcode == 0o23:
-                target = address & 0x7F
-            self.cpu.mem.write(
-                address,
-                encode_format_i(opcode, a=a, b=b, y=target),
-            )
-        for address, value in enumerate(
-            (0x1234_5678, 0x0000_0005, 0x0000_0003, 0x0000_0002,
-             0x00FF_00FF, 0xAAAA_5555, 0x0F0F_F0F0, 0x5555_AAAA,
-             0x0000_001F, 0x8000_0000, 0x7FFF_FFFF, 0xFFFFFFFF),
-            start=40,
-        ):
-            self.cpu.mem.write(address, value)
+        self.cpu.mem.load(program, 0)
+        self.cpu.mem.load([0x1234_8765, 0x0000_0010, 0xFFFF_FFF0], 0o50)
+        self.cpu.mem.write(0o61, 41)
         self.cpu.reset()
         self.last_instruction_word = 0
-        self.demo_instruction_count = 55
+        self.demo_instruction_count = len(program)
+        self.refresh()
+
+    def clear_all(self) -> None:
+        """Zero all memory and every register (both modes), P=0."""
+        self.cpu = CPU(Memory(self.cpu.mem.size))
+        self.cpu.reset()
+        self.last_instruction_word = 0
+        self.demo_instruction_count = 0
+        self.refresh()
+
+    def deposit(self) -> None:
+        """Write one octal word into memory, like a maintenance-panel deposit."""
+        try:
+            address = int(self.deposit_addr.get(), 8)
+            word = int(self.deposit_word.get(), 8)
+            self.cpu.mem.write(address, word)
+        except (ValueError, MemoryError_) as error:
+            self.status_label.configure(text=f"Deposit failed: {error}")
+            return
+        self.deposit_addr.set(f"{address + 1:o}")
         self.refresh()
 
     def switch_mode(self, mode: str) -> None:
@@ -242,22 +292,24 @@ class CPUWindow:
 
     def _refresh_y_calculation(self) -> None:
         inst = decode(self.last_instruction_word)
-        y_value = inst.y & ((1 << 18) - 1)
-        if inst.i:
-            b_value = self.cpu.regs.b[inst.b & 0xF]
-            s_value = self.cpu.regs.s[inst.s & 0xF]
-            effective = (y_value + b_value + s_value) & ((1 << 32) - 1)
+        if inst.f < 0o10 or not FORMAT_I_MNEMONICS.get(inst.f):
+            self.y_label.configure(text="(last instruction is not Format I)")
+            return
+        b_value = lower(self.cpu.regs.b[inst.b]) if inst.b else 0
+        if inst.k == 0:
             text = (
-                f"Y={self._format_octal(y_value, 18)} + "
-                f"B{inst.b & 0xF:02d}={self._format_octal(b_value, 19)} + "
-                f"S{inst.s & 0xF:02d}={self._format_octal(s_value, 19)} "
-                f"=> EA={self._format_octal(effective, 32)}"
+                f"k=0 constant: sy={inst.sy:06o} + B{inst.b}={b_value:06o} "
+                f"=> operand (16-bit, sign extended)"
             )
         else:
+            s_value = self.cpu.regs.s[inst.s] & ADDRESS_MASK
+            effective = (inst.y + b_value + s_value) & ADDRESS_MASK
             text = (
-                f"Y={self._format_octal(y_value, 18)} (direct) "
-                f"=> EA={self._format_octal(y_value, 18)}"
+                f"k={inst.k}  y={inst.y:05o} + B{inst.b}={b_value:06o} + "
+                f"S{inst.s}={s_value:06o} => Y={effective:06o}  [{K_DESCRIPTIONS[inst.k]}]"
             )
+            if inst.i:
+                text += "  (indirect: not implemented)"
         self.y_label.configure(text=text)
 
     def _refresh_memory(self) -> None:
@@ -316,9 +368,9 @@ class CPUWindow:
         self.refresh()
 
 
-def main() -> None:
+def main(blank: bool = False, deposits: list[tuple[int, int]] | None = None) -> None:
     root = tk.Tk()
-    CPUWindow(root)
+    CPUWindow(root, blank=blank, deposits=deposits)
     root.mainloop()
 
 

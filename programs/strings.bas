@@ -1,0 +1,20 @@
+10 REM STRING DEMO FOR THE UYK-7 BASIC
+20 A$ = "HELLO"
+30 $B = "WORLD"
+40 C$ = A$ + ", " + B$ + "!"
+50 PRINT C$
+60 PRINT "LENGTH = "; LEN(C$)
+70 PRINT "FIRST 5 = "; LEFT$(C$, 5)
+80 PRINT "LAST 6  = "; RIGHT$(C$, 6)
+90 PRINT "MIDDLE  = "; MID$(C$, 8, 5)
+100 PRINT "ASC(A$) = "; ASC(A$); "  CHR$(90) = "; CHR$(90)
+110 N = 1234
+120 S$ = STR$(N * 2)
+130 PRINT "STR$(N*2) = "; S$; "  VAL BACK = "; VAL(S$) + 1
+140 IF A$ < B$ THEN PRINT A$; " COMES BEFORE "; B$
+150 R$ = ""
+160 FOR I = LEN(A$) TO 1 STEP -1
+170 R$ = R$ + MID$(A$, I, 1)
+180 NEXT I
+190 PRINT "REVERSED: "; R$
+200 END

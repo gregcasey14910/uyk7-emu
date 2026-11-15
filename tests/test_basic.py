@@ -12,8 +12,8 @@ def run_basic(source: str, steps: int = 20000):
     cpu.run(steps)
     assert cpu.stop_reason == "HALT", cpu.stop_reason
     values = {name: to_int(cpu.mem.read(addr)) for name, addr in program.variables.items()}
-    printed = [to_int(cpu.mem.read(program.output_address + i))
-               for i in range(cpu.regs.b[3] & 0xFFFF)] if program.output_capacity else []
+    text = program.output_text(cpu.mem.read)
+    printed = [int(line) if line.lstrip("-").isdigit() else line for line in text.splitlines()]
     return cpu, values, printed, program
 
 
@@ -148,3 +148,4 @@ def test_loop_with_goto_counts():
 def test_errors(source, message):
     with pytest.raises(BasicError, match=message):
         compile_basic(source)
+

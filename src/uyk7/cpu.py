@@ -297,3 +297,38 @@ class CPU:
             self.step()
             steps += 1
         return steps
+
+
+_DSW_PARTS = ("ICW", "DSW ASR storage", "DSW interrupt status code", "DSW P storage")
+
+
+def cmr_name(address: int) -> str:
+    """Name of a control memory (CMR) address 000-177, card page 5."""
+    address &= 0o177
+    interrupt = bool(address & 0o100)
+    mode = "interrupt" if interrupt else "task"
+    low = address & 0o77
+    if low < 0o10:
+        return f"A{low} accumulator ({mode})"
+    if 0o11 <= low <= 0o17:
+        return f"B{low - 0o10} index ({mode})"
+    if 0o20 <= low <= 0o27:
+        return f"S{low - 0o20} base ({mode})"
+    if not interrupt:
+        if low == 0o10:
+            return "unassigned"
+        if 0o60 <= low <= 0o67:
+            return "breakpoint register"
+        if 0o70 <= low <= 0o77:
+            return "active status register (ASR)"
+        return "unassigned (not usable)"
+    if address == 0o110:
+        return "CP monitor clock"
+    if 0o140 <= address <= 0o157:
+        class_ = (address - 0o140) // 4 + 1
+        return f"class {'I' * class_ if class_ < 4 else 'IV'} {_DSW_PARTS[(address - 0o140) % 4]}"
+    if 0o160 <= address <= 0o167:
+        return f"SPR{address - 0o160} storage protection"
+    if 0o170 <= address <= 0o177:
+        return f"SIR{address - 0o170} segment identification"
+    return "unassigned (not usable)"

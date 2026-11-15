@@ -39,13 +39,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="GUI: preset task register, e.g. B1:10 or S2:200 (octal; repeatable)")
     parser.add_argument("--basic", metavar="FILE",
                         help="GUI: open a BASIC program and compile it into memory at 0")
+    parser.add_argument("--panel", action="store_true",
+                        help="GUI: also open the maintenance panel window")
     args = parser.parse_args(argv)
 
     if args.gui:
         from .gui import main as gui_main
 
         gui_main(blank=args.blank, deposits=args.deposit, regs=args.reg,
-                 basic_file=args.basic)
+                 basic_file=args.basic, panel=args.panel)
         return 0
 
     cpu = CPU()

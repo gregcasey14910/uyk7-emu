@@ -6,10 +6,11 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from .basic import BasicError, CompiledProgram, compile_basic
+from .basic import BasicError, CompiledProgram, compile_basic, read_string
 from .cpu import CPU, RESTARTABLE, IllegalInstruction
 from .isa import ADDRESS_MASK, decode, disassemble, encode_format_i, is_half_opcode, lookup
 from .memory import Memory, MemoryError_
+from .widgets import Led, ToggleSwitch
 from .word import lower, to_int
 
 GUI_MEMORY_WORDS = 1 << 13   # the full reach of the 13-bit y field
@@ -27,7 +28,8 @@ SAMPLE_BASIC = """10 REM Sum 1..10 into S; squares go to the output
 60 NEXT I
 70 AReg0 = S
 80 IF S > 50 THEN AReg1 = (S - 5) / 2
-90 END
+90 PRINT "SUM = "; S
+100 END
 """
 
 K_DESCRIPTIONS = {
@@ -45,70 +47,6 @@ HALT_LIGHT = 4              # HALT is the card's "4-Stop": light only
 STOP_SWITCHES = (5, 6, 7)   # JSC / RJSC, a = 5-7: toggle and light
 
 
-def _background(widget: tk.Misc) -> str:
-    return ttk.Style(widget).lookup("TLabelframe", "background") or widget.cget("background")
-
-
-class ToggleSwitch(tk.Canvas):
-    """A console toggle switch: lever down = OFF (default), click to flip to ON."""
-
-    WIDTH, HEIGHT = 40, 58
-
-    def __init__(self, parent: tk.Misc, command) -> None:
-        super().__init__(parent, width=self.WIDTH, height=self.HEIGHT,
-                         highlightthickness=0, background=_background(parent), cursor="hand2")
-        self.on = False
-        self._command = command
-        self.bind("<Button-1>", self._click)
-        self._draw()
-
-    def _click(self, _event=None) -> None:
-        self.set(not self.on)
-        self._command(self.on)
-
-    def set(self, on: bool) -> None:
-        self.on = on
-        self._draw()
-
-    def _draw(self) -> None:
-        self.delete("all")
-        cx, cy = self.WIDTH // 2, 26
-        # mounting plate and nut
-        self.create_rectangle(cx - 12, cy - 18, cx + 12, cy + 18, fill="#2b2b2b",
-                              outline="#111111", width=2)
-        self.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, fill="#9a9a9a", outline="#555555")
-        # lever: up for ON, down for OFF, with a ball tip
-        tip_y = cy - 16 if self.on else cy + 16
-        self.create_line(cx, cy, cx, tip_y, width=5, fill="#d8d8d8", capstyle=tk.ROUND)
-        self.create_oval(cx - 4, tip_y - 4, cx + 4, tip_y + 4, fill="#f2f2f2", outline="#777777")
-        self.create_text(cx, self.HEIGHT - 5, text="ON" if self.on else "OFF",
-                         font=("TkDefaultFont", 7, "bold"),
-                         fill="#0a7a0a" if self.on else "#555555")
-
-
-class Led(tk.Canvas):
-    """A console indicator lamp."""
-
-    SIZE = 20
-
-    def __init__(self, parent: tk.Misc) -> None:
-        super().__init__(parent, width=self.SIZE, height=self.SIZE, highlightthickness=0,
-                         background=_background(parent))
-        self.lit = None
-        self.set(False)
-
-    def set(self, lit: bool) -> None:
-        if lit == self.lit:
-            return
-        self.lit = lit
-        self.delete("all")
-        size = self.SIZE
-        self.create_oval(2, 2, size - 2, size - 2, fill="#ff2020" if lit else "#4a1414",
-                         outline="#220000", width=2)
-        if lit:
-            self.create_oval(6, 5, 10, 9, fill="#ffc0c0", outline="")
-
-
 class CPUWindow:
     def __init__(
         self,
@@ -118,6 +56,7 @@ class CPUWindow:
         deposits: list[tuple[int, int]] | None = None,
         regs: list[tuple[str, int, int]] | None = None,
         basic_file: str | None = None,
+        panel: bool = False,
     ) -> None:
         self.root = root
         self.cpu = cpu or CPU(Memory(GUI_MEMORY_WORDS))
@@ -161,6 +100,18 @@ class CPUWindow:
             self.load_demo()
         if basic_file:
             self.basic_open(basic_file)
+        if panel:
+            self.open_panel()
+
+    def open_panel(self) -> None:
+        """Open (or bring forward) the maintenance panel window."""
+        from .panel import open_panel
+
+        existing = getattr(self, "panel", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        self.panel = open_panel(self.root, lambda: self.cpu, on_change=self.refresh)
 
     def _build_layout(self) -> None:
         panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -199,6 +150,8 @@ class CPUWindow:
             side=tk.LEFT, padx=(4, 6)
         )
         ttk.Button(controls, text="Deposit", command=self.deposit).pack(side=tk.LEFT)
+        ttk.Button(controls, text="Maintenance Panel", command=self.open_panel).pack(
+            side=tk.LEFT, padx=(18, 0))
 
         state = ttk.LabelFrame(main, text="Processor State", padding=8)
         state.pack(fill=tk.X, pady=(0, 10))
@@ -562,9 +515,14 @@ class CPUWindow:
         lines.append(f"Data from {program.code_length:05o}:")
         for name, address in program.variables.items():
             lines.append(f"  {address:05o}  {name}")
+        for name, address in program.string_variables.items():
+            lines.append(f"  {address:05o}  {name}  (string, 9 words)")
         if program.output_capacity:
-            lines.append(f"  {program.output_address:05o}  PRINT buffer "
-                         f"({program.output_capacity} words, pointer B3)")
+            lines.append(f"  {program.output_address:05o}  PRINT text "
+                         f"({program.output_capacity} characters, count in B3)")
+        if program.routines:
+            lines.append("")
+            lines.append("Run-time routines: " + ", ".join(program.routines))
         self._set_text(self.basic_listing, "\n".join(lines))
         self.basic_status.configure(
             text=(f"Loaded {program.code_length} words of code at 00000. Working registers "
@@ -581,17 +539,25 @@ class CPUWindow:
             return
         lines = []
         if program.output_capacity:
-            count = min(lower(self.cpu.task_regs.b[3]), program.output_capacity)
-            values = [to_int(self.cpu.mem.read(program.output_address + i)) for i in range(count)]
+            text = program.output_text(self.cpu.mem.read)
             lines.append("PRINT output:")
-            lines.extend(f"  {value}" for value in values)
-            if not values:
+            shown = text.expandtabs(8).split("\n")
+            if shown and shown[-1] == "":
+                shown.pop()
+            lines.extend(f"  {line}" for line in shown)
+            if not text:
                 lines.append("  (nothing yet)")
             lines.append("")
         lines.append(f"{'Variable':10}{'Addr':7}{'Decimal':>13}  Octal")
         for name, address in program.variables.items():
             word = self.cpu.mem.read(address)
             lines.append(f"{name:10}{address:05o}  {to_int(word):>13}  {word:011o}")
+        if program.string_variables:
+            lines.append("")
+            lines.append(f"{'String':10}{'Addr':7}{'Len':>4}  Text")
+            for name, address in program.string_variables.items():
+                value = read_string(self.cpu.mem.read, address)
+                lines.append(f"{name:10}{address:05o}  {len(value):>4}  \"{value}\"")
         regs = [i for i in range(8) if f"AREG{i}" in self.basic_text.get("1.0", tk.END).upper()]
         if regs:
             lines.append("")
@@ -868,9 +834,11 @@ def main(
     deposits: list[tuple[int, int]] | None = None,
     regs: list[tuple[str, int, int]] | None = None,
     basic_file: str | None = None,
+    panel: bool = False,
 ) -> None:
     root = tk.Tk()
-    CPUWindow(root, blank=blank, deposits=deposits, regs=regs, basic_file=basic_file)
+    CPUWindow(root, blank=blank, deposits=deposits, regs=regs, basic_file=basic_file,
+              panel=panel)
     root.mainloop()
 
 

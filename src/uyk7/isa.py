@@ -321,6 +321,7 @@ def resolve_address(cpu: "CPU", b: int, s: int, y: int, i: int) -> int:
                 address = (d + lower(b_value) + _base(cpu, (b_value >> 16) & 7)) & ADDRESS_MASK
         else:
             raise IllegalInstruction("character indirect addressing (c=01/11) not implemented")
+    cpu.y = address
     return address
 
 
@@ -358,10 +359,16 @@ K_FIELDS: dict[int, tuple[int, int, bool]] = {
 def read_operand(cpu: "CPU", inst: Instruction) -> int:
     """Normal Read (memory to arithmetic), Table 4-1."""
     if inst.k == 0:
-        return sign_extend_16(constant_plus_b(cpu, inst))
+        return operand(cpu, sign_extend_16(constant_plus_b(cpu, inst)))
     shift, width, signed = K_FIELDS[inst.k]
     value = (cpu.mem.read(effective_address(cpu, inst)) >> shift) & ((1 << width) - 1)
-    return sign_extend_16(value) if signed else value
+    return operand(cpu, sign_extend_16(value) if signed else value)
+
+
+def operand(cpu: "CPU", d: int, q: int = 0) -> int:
+    """Record the operand just created in D (and Q, for a two-word operand)."""
+    cpu.d, cpu.q = d & MASK, q & MASK
+    return d
 
 
 def require_memory_k(inst: Instruction) -> None:
@@ -380,6 +387,7 @@ def store_operand(cpu: "CPU", inst: Instruction, value: int) -> None:
     address = effective_address(cpu, inst)
     shift, width, _ = K_FIELDS[inst.k]
     field_mask = ((1 << width) - 1) << shift
+    operand(cpu, value & ((1 << width) - 1))
     old = cpu.mem.read(address)
     write_word(cpu, address, (old & ~field_mask) | ((value << shift) & field_mask))
 

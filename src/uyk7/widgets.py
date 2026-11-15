@@ -191,3 +191,145 @@ class Jack(tk.Canvas):
         super().__init__(parent, width=size, height=size, highlightthickness=0,
                          background=background)
         self.create_oval(3, 3, size - 3, size - 3, fill="#000000", outline="#3a3a3a", width=2)
+
+
+class Knob(tk.Canvas):
+    """A speed-control knob: knurled creamy-white rim, dark face, white pointer.
+
+    The value is a percentage, 0-100 in steps of 10. Clicking the top half of the
+    knob raises it 10 %, the bottom half lowers it 10 %; 0 % means stopped. The
+    pointer sweeps 300 degrees through 12:00, from 7:00 (100 %, MAX) to 5:00 (0 %, MIN).
+    """
+
+    MAX_CLOCK, SWEEP = 210.0, 300.0     # 7:00, measured clockwise from 12:00
+    STEP = 10
+
+    def __init__(self, parent: tk.Misc, size: int = 66, value: int = 50,
+                 command: Callable[[int], None] | None = None,
+                 background: str = "#111111") -> None:
+        super().__init__(parent, width=size, height=size, highlightthickness=0,
+                         cursor="hand2", background=background)
+        self.size = size
+        self.value = value
+        self.command = command
+        self.bind("<Button-1>", self._click)
+        self._draw()
+
+    def angle(self) -> float:
+        """Pointer position in clock degrees (clockwise from 12:00)."""
+        return (self.MAX_CLOCK + (1 - self.value / 100) * self.SWEEP) % 360
+
+    def set(self, value: int) -> None:
+        self.value = max(0, min(100, int(value)))
+        self._draw()
+        if self.command:
+            self.command(self.value)
+
+    def step(self, up: bool) -> None:
+        self.set(self.value + (self.STEP if up else -self.STEP))
+
+    def _click(self, event: tk.Event) -> None:
+        self.step(up=event.y < self.size / 2)
+
+    def _point(self, clock_deg: float, radius: float) -> tuple[float, float]:
+        import math
+        c = self.size / 2
+        a = math.radians(clock_deg)
+        return c + radius * math.sin(a), c - radius * math.cos(a)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        s, c = self.size, self.size / 2
+        rim = c - 2                       # outer radius
+        face = rim * 0.80                 # dark face radius
+        self.create_oval(c - rim, c - rim, c + rim, c + rim, fill="#f1e7cc",
+                         outline="#cbbf9e", width=1)
+        for tooth in range(72):           # knurling: fine radial grooves on the rim
+            angle = tooth * 5
+            self.create_line(*self._point(angle, face + 1), *self._point(angle, rim - 1),
+                             fill="#b3a582", width=1)
+        self.create_oval(c - face, c - face, c + face, c + face, fill="#1d1d1d",
+                         outline="#f1e7cc", width=2)
+        self.create_oval(c - face * 0.9, c - face * 0.9, c + face * 0.9, c + face * 0.9,
+                         outline="#2c2c2c", width=1)
+        angle = self.angle()
+        self.create_line(*self._point(angle, rim * 0.25), *self._point(angle, rim),
+                         fill="#ffffff", width=3, capstyle=tk.ROUND)
+
+
+class ThreeWaySwitch(tk.Canvas):
+    """A three-position bat-handle toggle: UP (latching), CENTER (rest), DOWN (momentary).
+
+    Click the top half: latch UP, or from UP go back to CENTER. Click the bottom
+    half: the lever snaps DOWN, on_momentary() fires, and it springs back to
+    CENTER by itself (from UP too: pushing it down releases the latch). In
+    CENTER the lever points straight out at the viewer, drawn as a short arm to
+    the left so it reads differently from UP and DOWN.
+    """
+
+    WIDTH, HEIGHT = ToggleSwitch.WIDTH, ToggleSwitch.HEIGHT
+    UP, CENTER, DOWN = "up", "center", "down"
+    SPRING_MS = 250             # how long the momentary DOWN is shown
+
+    def __init__(self, parent: tk.Misc, background: str | None = None,
+                 plate: str = "#2b2b2b",
+                 on_momentary: Callable[[], None] | None = None,
+                 on_latch: Callable[[bool], None] | None = None,
+                 latching: bool = True) -> None:
+        super().__init__(parent, width=self.WIDTH, height=self.HEIGHT,
+                         highlightthickness=0, cursor="hand2",
+                         background=background or default_background(parent))
+        self.position = self.CENTER
+        self.on_momentary = on_momentary
+        self.on_latch = on_latch
+        self.latching = latching      # False: momentary-down only, the top does nothing
+        self._plate = plate
+        self._spring_job: str | None = None
+        self.bind("<Button-1>", self._click)
+        self._draw()
+
+    def _click(self, event: tk.Event) -> None:
+        if event.y < 26:
+            self.push_up()
+        else:
+            self.push_down()
+
+    def push_up(self) -> None:
+        """Top half: latch UP, or release an UP latch back to CENTER."""
+        if self.position == self.DOWN or not self.latching:
+            return
+        latched = self.position != self.UP
+        self.position = self.UP if latched else self.CENTER
+        self._draw()
+        if self.on_latch:
+            self.on_latch(latched)
+
+    def push_down(self) -> None:
+        """Bottom half: momentary DOWN, fire, then spring back to CENTER."""
+        if self.position == self.DOWN:
+            return
+        if self.position == self.UP and self.on_latch:
+            self.on_latch(False)
+        self.position = self.DOWN
+        self._draw()
+        self.update_idletasks()            # show the lever down while the action runs
+        if self.on_momentary:
+            self.on_momentary()
+        self._spring_job = self.after(self.SPRING_MS, self._spring_back)
+
+    def _spring_back(self) -> None:
+        self._spring_job = None
+        self.position = self.CENTER
+        self._draw()
+
+    def _draw(self) -> None:
+        self.delete("all")
+        cx, cy = self.WIDTH // 2, 26
+        self.create_rectangle(cx - 12, cy - 18, cx + 12, cy + 18, fill=self._plate,
+                              outline="#111111", width=2)
+        self.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, fill="#9a9a9a", outline="#555555")
+        tip_x, tip_y = {self.UP: (cx, cy - 16), self.DOWN: (cx, cy + 16),
+                        self.CENTER: (cx - 9, cy)}[self.position]
+        self.create_line(cx, cy, tip_x, tip_y, width=5, fill="#d8d8d8", capstyle=tk.ROUND)
+        self.create_oval(tip_x - 4, tip_y - 4, tip_x + 4, tip_y + 4, fill="#f2f2f2",
+                         outline="#777777")

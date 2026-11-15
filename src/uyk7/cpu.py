@@ -68,6 +68,19 @@ class CPU:
         self.regs = self.task_regs
         self.asr = 0
         self.halted = False
+        # U register: the instruction register. Figure 1-14 (CP block diagram) shows
+        # it loaded from the I (instruction) bus, upper half feeding the function
+        # translator and lower half the address adder. Here: the word holding the
+        # instruction most recently fetched for execution.
+        self.u = 0
+        # Other Figure 1-14 registers shown by REGISTER SELECT:
+        #   Y  final operand address, computed to go to memory for the operand
+        #   M  the operand address currently being sent to memory (any operand
+        #      read or write, indirect words included)
+        #   D, Q  results of operand creation: D = the operand (k-designator field,
+        #      constant, or the word at Y); Q = second word of a two-word operand
+        #   R  repeat counter for RP (Repeat)
+        self.y = self.m = self.d = self.q = self.r = 0
         self.stop_reason = ""
         self.stop_indicator: int | None = None  # console stop light: 4 = HALT, 5-7 = stop switch
         self.cycles = 0
@@ -275,6 +288,8 @@ class CPU:
         lower = self.lower
         try:
             word = self.mem.read(pc)
+            self.u = word & MASK
+            fetched = self.mem.accesses
             if lower:
                 self.jump(pc + 1, False)
                 isa.execute_half(self, word & 0xFFFF)
@@ -284,6 +299,8 @@ class CPU:
             else:
                 self.jump(pc + 1, False)
                 isa.execute_word(self, word)
+            if self.mem.accesses != fetched:          # the instruction used memory
+                self.m = self.mem.last_address
         except (IllegalInstruction, MemoryError_) as error:
             self.stop(str(error))
             where = f"{pc:o}{'L' if lower else ''}"

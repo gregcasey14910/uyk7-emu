@@ -11,6 +11,7 @@ from math import isqrt
 from typing import TYPE_CHECKING
 
 from .isa import (
+    operand,
     ADDRESS_MASK,
     B_MASK,
     MASK64,
@@ -50,7 +51,7 @@ def _next(a: int) -> int:
 
 
 def _word(cpu: "CPU", inst: Instruction) -> int:
-    return cpu.mem.read(effective_address(cpu, inst))
+    return operand(cpu, cpu.mem.read(effective_address(cpu, inst)))
 
 
 def _magnitude(word: int) -> int:
@@ -428,14 +429,14 @@ def _ds(cpu, inst):
 
 def _replace_a(cpu, inst, compute) -> None:
     address = effective_address(cpu, inst)
-    value = compute(cpu.regs.a[inst.a], cpu.mem.read(address)) & MASK
+    value = compute(cpu.regs.a[inst.a], operand(cpu, cpu.mem.read(address))) & MASK
     cpu.regs.a[inst.a] = value
     write_word(cpu, address, value)
 
 
 def _replace_next(cpu, inst, compute) -> None:
     address = effective_address(cpu, inst)
-    value = compute(cpu.mem.read(address)) & MASK
+    value = compute(operand(cpu, cpu.mem.read(address))) & MASK
     cpu.regs.a[_next(inst.a)] = value
     write_word(cpu, address, value)
 
@@ -480,7 +481,7 @@ def _rnlp(cpu, inst):
 @handler("TSF")
 def _tsf(cpu, inst):
     address = effective_address(cpu, inst)
-    word = cpu.mem.read(address)
+    word = operand(cpu, cpu.mem.read(address))
     cpu.set_equal_only(not word & SIGN)
     write_word(cpu, address, word | SIGN)
 
@@ -493,6 +494,7 @@ def _y_pair(cpu, inst) -> tuple[int, int]:
     address = effective_address(cpu, inst)
     low = cpu.mem.read(address)
     high = cpu.mem.read((address + 1) & ADDRESS_MASK)
+    operand(cpu, low, high)
     return (high << 32) | low, address
 
 
@@ -568,7 +570,8 @@ def _fp_pack(cpu, a: int, mantissa: Fraction, exponent: int, rounded: bool) -> N
 def _fp_operands(cpu, inst):
     address = effective_address(cpu, inst)
     ea, ma = _fp_unpack(cpu, cpu.regs.a[inst.a], cpu.regs.a[_next(inst.a)])
-    ey, my = _fp_unpack(cpu, cpu.mem.read(address), cpu.mem.read((address + 1) & ADDRESS_MASK))
+    first = operand(cpu, cpu.mem.read(address), cpu.mem.read((address + 1) & ADDRESS_MASK))
+    ey, my = _fp_unpack(cpu, first, cpu.q)
     return ea, ma, ey, my
 
 
@@ -726,11 +729,13 @@ def _rp(cpu, inst):
         raise IllegalInstruction(f"RP: {name} is not repeatable")
     increment = sign_extend_16(inst.sy) & 0xFFFF
     compare_type = entry.mnemonic in COMPARE_TYPE
+    cpu.r = lower(cpu.regs.b[7])                   # R: the repeat counter, from B7
     while lower(cpu.regs.b[7]) != 0:
         cpu.last_store = None
         execute_word(cpu, word)
         cpu.cycles += 1
         _increment_b(cpu, 7, -1)
+        cpu.r = lower(cpu.regs.b[7])
         if ni.b:
             _increment_b(cpu, ni.b, increment)
         if _repeat_done(cpu, inst.a, compare_type, ni.a):

@@ -12,9 +12,15 @@ Language
                         unless it finishes with ; or ,
     IF expr relop expr THEN line | statement    relop: = <> < <= > >=
                         (both sides numeric, or both sides strings)
+    IF [NOT] JUMPn THEN line | statement
+                        console JUMP switch n (1-3) set (NOT: not set); compiles
+                        to JC n, the Manual Jump (switch) instruction
     GOTO line   GOSUB line   RETURN
     FOR v = expr TO expr [STEP constant]  ...  NEXT [v]
     END   STOP          compile to HALT
+    STOP n              conditional stop: halts only if console STOP switch n (5-7)
+                        is set, and the next start continues with the next
+                        statement; compiles to JSC n, the Manual Jump (stop switch)
     REM ...             comment
 Numeric expressions: integers, variables, ARegX, + - * / (truncating), unary -,
     ( ), LEN(s$), ASC(s$), VAL(s$)
@@ -836,9 +842,73 @@ class Compiler:
         self.e.half(HALT_HALF)
         self.e.flush()
 
-    st_stop = st_end
+    def st_stop(self, p: Parser) -> None:
+        if p.tok.kind != "num":
+            self.st_end(p)                                   # plain STOP: HALT
+            return
+        switch = p.take().value
+        if not 5 <= switch <= 7:
+            raise BasicError(p.where, f"STOP {switch}: the stop switches are 5-7")
+        resume = self.new_label("C")
+        # JSC n, resume: set -> stop (continue at resume on restart); not set -> next
+        self.e.word(lambda r, lab=resume, n=switch: f3(0o53, a=n, f3=3, y=r(lab)))
+        self.e.label(resume)
+
+    def switch_test(self, p: Parser) -> tuple[int, bool] | None:
+        """[NOT] JUMPn followed by THEN/GOTO: (n, negated), consuming it; else None."""
+        i, negated = p.i, False
+        if p.tokens[i].kind == "name" and p.tokens[i].text == "NOT":
+            negated, i = True, i + 1
+        token = p.tokens[i]
+        match = re.fullmatch(r"JUMP(\d+)", token.text) if token.kind == "name" else None
+        if match is None:
+            if negated:
+                raise BasicError(p.where, "NOT is only for a jump switch: IF NOT JUMPn THEN")
+            return None
+        nxt = p.tokens[i + 1]
+        if not (nxt.kind == "kw" and nxt.text in ("THEN", "GOTO")):
+            return None                       # e.g. a variable JUMP1 compared with =
+        number = int(match.group(1))
+        if not 1 <= number <= 3:
+            raise BasicError(p.where, f"{token.text}: the jump switches are JUMP1-JUMP3")
+        p.i = i + 1
+        return number, negated
+
+    def jump_switch(self, switch: int, label: str) -> None:
+        """JC switch, label: jump if console jump switch is set."""
+        self.e.word(lambda r, lab=label, n=switch: f3(0o53, a=n, f3=3, y=r(lab)))
+
+    def st_if_switch(self, p: Parser, switch: int, negated: bool) -> None:
+        if p.accept("GOTO"):
+            number = p.line_number()
+        else:
+            p.expect("THEN")
+            number = p.line_number() if p.tok.kind == "num" else None
+        target = f"L{number}" if number is not None else None
+        if number is not None:
+            self.line_numbers.add(number)
+        if target is not None and not negated:
+            self.jump_switch(switch, target)                 # JC n, line
+            return
+        skip = self.new_label("S")
+        if negated:
+            self.jump_switch(switch, skip)                   # set: skip over it
+        else:
+            body = self.new_label("S")
+            self.jump_switch(switch, body)                   # set: do it
+            self.jump(skip)                                  # not set: skip
+            self.e.label(body)
+        if target is not None:
+            self.jump(target)
+        else:
+            self.statement(p)
+        self.e.label(skip)
 
     def st_if(self, p: Parser) -> None:
+        switch = self.switch_test(p)
+        if switch is not None:
+            self.st_if_switch(p, *switch)
+            return
         left = p.expression()
         token = p.take()
         if token.kind != "op" or token.text not in JUMP_ON:

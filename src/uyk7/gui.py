@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -16,6 +17,7 @@ from .word import lower, to_int
 GUI_MEMORY_WORDS = 1 << 13   # the full reach of the 13-bit y field
 MEMORY_ROWS = 30
 BASIC_STEP_LIMIT = 100_000
+RUN_SLICE_MS = 30          # a run executes in slices this long, so the windows stay live
 # Correlation colours: BASIC line <-> the memory words it generated.
 LINE_COLORS = ("#ffd6d6", "#ffe7c2", "#fff6a8", "#d6f5c6",
                "#c8eef2", "#d2dcfc", "#e5d3fa", "#f8d0e8")
@@ -84,6 +86,14 @@ class CPUWindow:
         self.y_label: ttk.Label
         self.demo_instruction_count = 0
         self.last_instruction_word: int = 0
+        self.running = False              # a run is in progress (see _run_slice)
+        self.run_basic = False            # ... started by Run BASIC
+        self.stop_requested = False
+        self.stop_at_line = False         # STOP in a BASIC mode: finish the line first
+        self.status_note = "Ready"        # status shown while not running
+        self.line_starts: set[int] = set()  # addresses where BASIC lines begin
+        self.line_instruction_count = 0   # UYK-7 instructions so far in this BASIC line
+        self._run_job: str | None = None
 
         root.title("AN/UYK-7 CPU Registers")
         root.minsize(1500, 720)
@@ -109,9 +119,17 @@ class CPUWindow:
 
         existing = getattr(self, "panel", None)
         if existing is not None and existing.winfo_exists():
-            existing.lift()
+            existing.bring_to_front()
             return
-        self.panel = open_panel(self.root, lambda: self.cpu, on_change=self.refresh)
+        actions = {("BASIC", "RUN"): self.basic_run, ("BASIC", "STEP"): self.basic_step,
+                   ("UYK-7", "RUN"): self.run, ("UYK-7", "STEP"): self.step,
+                   "STOP": self.request_stop, "MASTER CLEAR": self.master_clear,
+                   "LINE COUNT": lambda: self.line_instruction_count,
+                   "RUNNING": lambda: self.running}
+        self.panel = open_panel(self.root, lambda: self.cpu, on_change=self.refresh,
+                                actions=actions)
+        # once the main window has been drawn, raise the panel over it
+        self.root.after(400, self.panel.bring_to_front)
 
     def _build_layout(self) -> None:
         panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -133,6 +151,8 @@ class CPUWindow:
         controls.pack(fill=tk.X, pady=(0, 10))
         ttk.Button(controls, text="Step", command=self.step).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(controls, text="Run", command=self.run).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(controls, text="Stop", command=lambda: self.request_stop(False)).pack(
+            side=tk.LEFT, padx=(0, 6))
         ttk.Button(controls, text="Reset + Load Demo", command=self.load_demo).pack(
             side=tk.LEFT, padx=(0, 6)
         )
@@ -421,7 +441,7 @@ class CPUWindow:
 
     def basic_step(self) -> None:
         """Run machine instructions until the next BASIC line is reached."""
-        if not self._basic_ready():
+        if self.running or not self._basic_ready():
             return
         program = self.basic_program
         start_row = program.rows.get(self.cpu.regs.p)
@@ -429,7 +449,7 @@ class CPUWindow:
         try:
             while steps < BASIC_STEP_LIMIT:
                 self.last_instruction_word = self.cpu.mem.read(self.cpu.regs.p)
-                self.cpu.step()
+                self.execute_one()
                 steps += 1
                 if self.cpu.halted:
                     break
@@ -453,12 +473,9 @@ class CPUWindow:
         self.refresh()
 
     def basic_run(self) -> None:
-        if not self._basic_ready():
+        if self.running or not self._basic_ready():
             return
-        self.run()
-        self.basic_status.configure(
-            text=f"Run: {self.cpu.stop_reason or 'running'} after {self.cpu.cycles} instructions",
-            foreground="#1a5e1a")
+        self._start_run(basic=True)
 
     def basic_open(self, path: str | None = None) -> None:
         """Put a .bas file in the editor and compile it into memory at 0."""
@@ -503,6 +520,8 @@ class CPUWindow:
         self.clear_all()
         self.cpu.mem.load(program.words, 0)
         self.basic_program = program
+        self.line_starts = set(program.row_starts.values())
+        self.line_instruction_count = 0
         self.basic_loaded_source = self.basic_text.get("1.0", "end-1c")
         self._basic_apply_colors()
         lines = [f"{'ADDR':6}{'WORD':13}{'INSTRUCTION':26}BASIC"]
@@ -573,15 +592,21 @@ class CPUWindow:
             self.switches.discard(number)
 
     def _refresh_console(self) -> None:
+        for number, switch in self.switch_widgets.items():   # may be flipped on the panel
+            if switch.on != (number in self.switches):
+                switch.set(number in self.switches)
         lit = self.cpu.stop_indicator if self.cpu.halted else None
         for number, led in self.leds.items():
             led.set(number == lit)
 
     def load_demo(self) -> None:
         """Load a short Format I program exercising the k designators."""
+        self._end_run()
         self.cpu = CPU(Memory(GUI_MEMORY_WORDS))
         self.cpu.switches = self.switches
         self.basic_program = None
+        self.line_starts = set()
+        self.line_instruction_count = 0
         self._basic_clear_tags()
         program = [
             encode_format_i(0o10, a=0, k=0, y=5),          # LA  A0, =5
@@ -608,10 +633,13 @@ class CPUWindow:
 
     def clear_all(self) -> None:
         """Zero all memory and every register (both modes), P=0."""
+        self._end_run()
         self.cpu = CPU(Memory(self.cpu.mem.size))
         self.cpu.switches = self.switches
         self.cpu.reset()
         self.basic_program = None
+        self.line_starts = set()
+        self.line_instruction_count = 0
         if hasattr(self, "basic_text"):
             self._basic_clear_tags()
         self.follow_p.set(True)
@@ -695,7 +723,7 @@ class CPUWindow:
         elif self.demo_instruction_count and self.cpu.cycles >= self.demo_instruction_count:
             self.status_label.configure(text="Demo Complete")
         else:
-            self.status_label.configure(text="Running")
+            self.status_label.configure(text="Running" if self.running else self.status_note)
         self._refresh_memory()
 
     @staticmethod
@@ -799,6 +827,8 @@ class CPUWindow:
         self.memory_scroll.set(first / size, last / size)
 
     def step(self) -> None:
+        if self.running:
+            return
         if self.demo_instruction_count and self.cpu.cycles >= self.demo_instruction_count:
             self.status_label.configure(text="Demo Complete")
             return
@@ -808,24 +838,129 @@ class CPUWindow:
         try:
             address = self.cpu.regs.p
             self.last_instruction_word = self.cpu.mem.read(address) & 0xFFFFFFFF
-            self.cpu.step()
+            self.execute_one()
         except IllegalInstruction as error:
             self.status_label.configure(text=f"Halted: {error}")
         self.refresh()
 
     def run(self) -> None:
-        if self.demo_instruction_count:
-            remaining = self.demo_instruction_count - self.cpu.cycles
-            if remaining <= 0:
-                self.status_label.configure(text="Demo Complete")
-                return
-        self.cpu.restart()
+        if self.running:
+            return
+        if self.demo_instruction_count and self.cpu.cycles >= self.demo_instruction_count:
+            self.status_label.configure(text="Demo Complete")
+            return
+        self._start_run(basic=False)
+
+    # ------------------------------------------------------------ running, STOP, MASTER CLEAR
+
+    def execute_one(self) -> None:
+        """Execute one UYK-7 instruction, counting it within its BASIC line: the
+        instruction at a line's first address is number 1 (SEQUENCE CONTROL lamps)."""
+        if not self.cpu.lower and self.cpu.regs.p in self.line_starts:
+            self.line_instruction_count = 1
+        elif self.line_starts:
+            self.line_instruction_count += 1
+        self.cpu.step()
+
+    def _start_run(self, basic: bool) -> None:
+        """Run in time slices (RUN_SLICE_MS) so the windows, STOP and MASTER CLEAR
+        keep working while the program runs; it ends on a halt or a STOP."""
+        self.cpu.restart()            # continue after HALT / wait / stop switch
+        if self.cpu.halted:
+            self.refresh()
+            return
+        self.running = True
+        self.run_basic = basic
+        self.status_note = "Ready"
+        self.stop_requested = False
+        self.status_label.configure(text="Running")
+        self._run_job = self.root.after(1, self._run_slice)
+
+    def _at_basic_line_start(self) -> bool:
+        program = self.basic_program
+        if program is None:
+            return True
+        p = self.cpu.regs.p
+        row = program.rows.get(p)
+        return not self.cpu.lower and row is not None and program.row_starts.get(row) == p
+
+    def _run_slice(self) -> None:
+        self._run_job = None
+        if not self.running:
+            return
+        deadline = time.perf_counter() + RUN_SLICE_MS / 1000
         try:
-            self.cpu.run(
-                max_steps=remaining if self.demo_instruction_count else 200_000
-            )
+            while time.perf_counter() < deadline:
+                for _ in range(500):
+                    if self.cpu.halted:
+                        self._finish_run(f"Stopped: {self.cpu.stop_reason}")
+                        return
+                    if self.stop_requested and (not self.stop_at_line
+                                                or self._at_basic_line_start()):
+                        self._finish_run("Stopped by STOP")
+                        return
+                    if (self.demo_instruction_count
+                            and self.cpu.cycles >= self.demo_instruction_count):
+                        self._finish_run("Demo Complete")
+                        return
+                    self.last_instruction_word = self.cpu.mem.read(self.cpu.regs.p) & 0xFFFFFFFF
+                    self.execute_one()
         except IllegalInstruction as error:
-            self.status_label.configure(text=f"Halted: {error}")
+            self._finish_run(f"Halted: {error}")
+            return
+        self.refresh()
+        self._run_job = self.root.after(1, self._run_slice)
+
+    def _finish_run(self, message: str) -> None:
+        self.running = False
+        self.stop_requested = False
+        self.status_note = message
+        self.status_label.configure(text=message)
+        if self.run_basic and hasattr(self, "basic_status"):
+            where = ""
+            if self.basic_program is not None:
+                row = self.basic_program.rows.get(self.cpu.regs.p)
+                number = self.basic_program.line_numbers.get(row) if row is not None else None
+                if number is not None and not self.cpu.halted:
+                    where = f", next line {number}"
+            self.basic_status.configure(
+                text=f"Run: {message} after {self.cpu.cycles} instructions{where}",
+                foreground="#1a5e1a")
+        self.refresh()
+
+    def _end_run(self) -> None:
+        """Abandon a run in progress at once (Clear, load, MASTER CLEAR)."""
+        if self._run_job is not None:
+            self.root.after_cancel(self._run_job)
+            self._run_job = None
+        self.running = False
+        self.stop_requested = False
+
+    def request_stop(self, basic: bool = False) -> None:
+        """STOP: end the run after the current UYK-7 instruction, or (basic=True)
+        once the current BASIC line has finished, i.e. at the next line start."""
+        if not self.running:
+            self.status_label.configure(text="STOP: not running")
+            return
+        self.stop_at_line = basic and self.basic_program is not None
+        self.stop_requested = True
+
+    def master_clear(self) -> None:
+        """MASTER CLEAR: stop, reset the machine (registers, P = 0, stop lights) and
+        reload the BASIC program, so the next start begins it from the beginning."""
+        self._end_run()
+        self.cpu.reset()
+        self.line_instruction_count = 0
+        program = self.basic_program
+        if program is not None:
+            self.cpu.mem.load(program.words, 0)     # fresh variables and PRINT buffer
+        self.last_instruction_word = 0
+        self.follow_p.set(True)
+        self.status_note = "MASTER CLEAR"
+        self.status_label.configure(text="MASTER CLEAR")
+        if hasattr(self, "basic_status"):
+            self.basic_status.configure(text="MASTER CLEAR: ready at the start",
+                                        foreground="#1a5e1a")
         self.refresh()
 
 

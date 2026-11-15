@@ -149,3 +149,76 @@ def test_errors(source, message):
     with pytest.raises(BasicError, match=message):
         compile_basic(source)
 
+
+
+@pytest.mark.parametrize(("switches", "expected"), [
+    (set(), [1, 2, 3, "NOT SET", "DONE"]),
+    ({1}, [1, 2, 3, "SET", "DONE"]),
+])
+def test_if_jump_switch(switches, expected):
+    source = """10 I = 0
+20 I = I + 1
+30 PRINT I
+40 IF I < 3 THEN 20
+50 IF JUMP1 THEN PRINT "SET"
+60 IF NOT JUMP1 THEN PRINT "NOT SET"
+70 PRINT "DONE"
+"""
+    program = compile_basic(source)
+    cpu = CPU(Memory(8192))
+    cpu.switches = set(switches)
+    cpu.mem.load(program.words)
+    cpu.run(20000)
+    assert cpu.stop_reason == "HALT"
+    assert program.output_text(cpu.mem.read).splitlines() == [str(x) for x in expected]
+
+
+def test_if_not_jump_switch_goto_loops_until_switch_set():
+    program = compile_basic("10 N = N + 1\n20 IF NOT JUMP1 THEN 10\n30 END")
+    cpu = CPU(Memory(8192))
+    cpu.switches = set()
+    cpu.mem.load(program.words)
+    cpu.run(500)
+    assert not cpu.halted                      # JUMP1 not set: keeps looping
+    cpu.switches.add(1)
+    cpu.run(50)
+    assert cpu.stop_reason == "HALT"
+    assert "JC" in " ".join(text for _, _, text, _ in program.listing)
+
+
+def test_jump_switch_errors():
+    with pytest.raises(BasicError, match="JUMP1-JUMP3"):
+        compile_basic("10 IF JUMP4 THEN 10")
+    with pytest.raises(BasicError, match="NOT is only"):
+        compile_basic("10 IF NOT X THEN 10")
+
+
+def test_stop_n_halts_only_when_the_stop_switch_is_set():
+    source = "10 FOR I = 1 TO 3\n20 STOP 7\n30 N = N + I\n40 NEXT I\n50 END"
+    program = compile_basic(source)
+    assert "JSC 7" in " ".join(text for _, _, text, _ in program.listing)
+    cpu = CPU(Memory(8192))
+    cpu.switches = set()                       # switch 7 off: runs straight through
+    cpu.mem.load(program.words)
+    cpu.run(2000)
+    assert cpu.stop_reason == "HALT"
+    assert to_int(cpu.mem.read(program.variables["N"])) == 6
+
+    cpu = CPU(Memory(8192))
+    cpu.switches = {7}                         # switch 7 on: stops once per pass
+    cpu.mem.load(program.words)
+    stops = 0
+    while True:
+        cpu.run(2000)
+        if cpu.stop_reason != "STOP SWITCH":
+            break
+        assert cpu.stop_indicator == 7
+        stops += 1
+        cpu.restart()                          # start again: carries on after STOP 7
+    assert cpu.stop_reason == "HALT" and stops == 3
+    assert to_int(cpu.mem.read(program.variables["N"])) == 6
+
+
+def test_stop_n_only_for_stop_switches():
+    with pytest.raises(BasicError, match="5-7"):
+        compile_basic("10 STOP 3")

@@ -22,7 +22,7 @@ from typing import Callable
 
 from .cpu import CPU, cmr_name
 from .isa import ADDRESS_MASK
-from .widgets import Jack, LampButton, Led, ToggleSwitch
+from .widgets import Jack, Knob, LampButton, Led, ThreeWaySwitch, ToggleSwitch
 from .word import to_int
 
 PANEL_BG = "#141414"
@@ -34,11 +34,13 @@ FONT = ("Arial", 8)
 TITLE_FONT = ("Arial", 9)
 REFRESH_MS = 100
 LAMP = 26
+TITLE_DROP = 6        # box titles sit this many pixels below the top rule, as in the photo
 
 CpuProvider = Callable[[], CPU]
 
 # Item: (kind, label above, label below). Kinds: lamp, red, green, white,
-# switch, jack, mark (an octal-group triangle).
+# switch, switch3 (three-position: latching up, momentary down), switch3m (momentary
+# down only, rest in the middle), jack, knob (speed control), mark (octal triangle).
 Item = tuple[str, str, str]
 
 
@@ -89,22 +91,25 @@ MAINTENANCE_LAYOUT: list[list[tuple[str, list[list[Item]]]]] = [
     ],
 ]
 
-LOWER_LAYOUT: list[list[tuple[str, list[list[Item]]]]] = [
+# Lower right of the panel: three COLUMNS of boxes (as in the photo the box edges do
+# not line up across columns, and STOP is one tall box: lamps 4-7 over switches 5-7).
+# A box with no rows is built by a MaintenancePanel method (see lower_live).
+
+LOWER_COLUMNS: list[list[tuple[str, list[list[Item]]]]] = [
     [
         ("BREAKPOINT", [[("lamp", "", "STOP"), ("jack", "PROGRAM", "MANUAL")]]),
-        ("DISCONNECT", [[("jack", "", "B7"), ("jack", "", "P"), ("jack", "TEST", "")]]),
-        ("SEQUENCE CONTROL", [lamps("INT", "I", "IA", "OP1", "OP2", "CLEAR")]),
-    ],
-    [
-        ("BOOTSTRAP", [[("jack", "1  0  2", ""), ("jack", "AUTO REC", "MANUAL")]]),
-        ("STOP", [lamps("4", "5", "6", "7")]),
-        ("MODE", [lamps("RUN", "INST", "SEQ", "PHASE")]),
-    ],
-    [
+        ("BOOTSTRAP", []),
         ("JUMP", [[("switch", "", "1"), ("switch", "", "2"), ("switch", "", "3")]]),
-        ("STOP", [[("switch", "", "5"), ("switch", "", "6"), ("switch", "", "7")]]),
-        ("", [[("jack", "LSO", "CONTROL"), ("switch", "", "STOP"), ("switch", "LSO", "START"),
-               ("switch", "MASTER", "CLEAR")]]),
+    ],
+    [
+        ("DISCONNECT", [[("jack", "", "B7"), ("jack", "", "P"), ("jack", "TEST", "")]]),
+        ("STOP", []),
+    ],
+    [
+        ("SEQUENCE CONTROL", [lamps("INT", "I", "IA", "OP1", "OP2", "CLEAR")]),
+        ("MODE", []),          # live: BASIC RUN/STEP, UYK-7 RUN/STEP (not as in the photo)
+        ("", [[("knob", "LSO", "CONTROL"), ("switch3m", "", "STOP"), ("switch3", "LSO", "START"),
+               ("switch3m", "MASTER", "CLEAR")]]),
     ],
 ]
 
@@ -115,10 +120,14 @@ class FrontPanel(tk.Toplevel):
     title_text = "AN/UYK-7 Panel"
 
     def __init__(self, master: tk.Misc, cpu_provider: CpuProvider,
-                 on_change: Callable[[], None] | None = None) -> None:
+                 on_change: Callable[[], None] | None = None,
+                 actions: dict | None = None) -> None:
         super().__init__(master, background=PANEL_BG)
         self.cpu_provider = cpu_provider
         self.on_change = on_change      # called after the panel changes CPU state
+        # what LSO START does in each MODE, e.g. {("BASIC", "RUN"): window.basic_run},
+        # plus "STOP" (called with basic=True/False) and "MASTER CLEAR"
+        self.actions = actions or {}
         self.all_lamps: list[LampButton | Led] = []
         self.title(self.title_text)
         self._alive = True
@@ -144,7 +153,21 @@ class FrontPanel(tk.Toplevel):
 
     def close(self) -> None:
         self._alive = False
+        job = getattr(self, "_chase_job", None)
+        if job is not None:
+            self.after_cancel(job)
         self.destroy()
+
+    def bring_to_front(self) -> None:
+        """Raise the panel above the other windows (briefly topmost, so Windows
+        really paints it on top, then a normal window again)."""
+        if not self._alive or not self.winfo_exists():
+            return
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(200, lambda: self._alive and self.attributes("-topmost", False))
+        self.focus_force()
 
     def changed(self) -> None:
         """The panel altered CPU state: redraw it and tell the main window."""
@@ -159,12 +182,13 @@ class FrontPanel(tk.Toplevel):
 
     # ------------------------------------------------------------ drawing helpers
 
-    def box(self, parent: tk.Misc, title: str) -> tk.Frame:
+    def box(self, parent: tk.Misc, title: str, title_drop: int = TITLE_DROP) -> tk.Frame:
+        """A ruled box; title_drop lowers its title by that many pixels."""
         frame = tk.Frame(parent, background=PANEL_BG, highlightthickness=1,
                          highlightbackground=RULE, highlightcolor=RULE, padx=6, pady=2)
         if title:
             tk.Label(frame, text=title, font=TITLE_FONT, foreground=INK,
-                     background=PANEL_BG).pack(side=tk.TOP)
+                     background=PANEL_BG).pack(side=tk.TOP, pady=(title_drop, 0))
         return frame
 
     def label(self, parent: tk.Misc, text: str) -> tk.Label:
@@ -184,22 +208,33 @@ class FrontPanel(tk.Toplevel):
             self.all_lamps.append(widget)
         elif kind == "switch":
             widget = ToggleSwitch(cell, background=PANEL_BG, show_text=False, plate="#222222")
+        elif kind in ("switch3", "switch3m"):
+            widget = ThreeWaySwitch(cell, background=PANEL_BG, plate="#222222",
+                                    latching=kind == "switch3")
         elif kind == "jack":
             widget = Jack(cell, background=PANEL_BG)
+        elif kind == "knob":
+            widget = Knob(cell, background=PANEL_BG, command=command)
         else:  # mark
             widget = tk.Label(cell, text="▲", font=("Arial", 7), foreground=INK,
                               background=PANEL_BG)
         widget.pack(side=tk.TOP, padx=3)
         self.label(cell, below).pack(side=tk.TOP)
         cell.widget = widget  # type: ignore[attr-defined]
+        widget.panel_name = f"{above} {below}".strip()  # type: ignore[attr-defined]
         return cell
 
-    def fill_box(self, frame: tk.Frame, rows: list[list[Item]]) -> None:
+    def fill_box(self, frame: tk.Frame, rows: list[list[Item]]) -> list[tk.Widget]:
+        """Lay out rows of items; returns the widgets (lamp, switch, ...) in order."""
+        widgets = []
         for items in rows:
             line = tk.Frame(frame, background=PANEL_BG)
             line.pack(side=tk.TOP, pady=1)
             for kind, above, below in items:
-                self.item(line, kind, above, below).pack(side=tk.LEFT, anchor=tk.S)
+                cell = self.item(line, kind, above, below)
+                cell.pack(side=tk.LEFT, anchor=tk.S)
+                widgets.append(cell.widget)
+        return widgets
 
 
 # Central Processor Register octal marks, from the photo: (row, bit to the LEFT of the gap).
@@ -207,6 +242,18 @@ class FrontPanel(tk.Toplevel):
 CP_MARKS_UP = {"top": (30, 27, 24, 21, 18), "bottom": (15, 12, 9, 6, 3)}
 CP_MARKS_DOWN = {"top": (29, 26, 23, 20, 17), "bottom": (16, 13)}
 REGISTER_SELECT = (("D", "Q", "M", "U"), ("Y", "R", "CM", "P"))
+# REGISTER SELECT -> (CPU attribute, width in bits). The lamps can flip these bits
+# and CLEAR zeroes the register; the CPU reloads them as instructions execute.
+CPU_REGISTERS = {
+    "U": ("u", 32),    # instruction register
+    "D": ("d", 32),    # operand created (k field, constant, or word at Y)
+    "Q": ("q", 32),    # second word of a two-word operand
+    "M": ("m", 18),    # operand address being sent to memory
+    "Y": ("y", 18),    # final operand address computed
+    "R": ("r", 16),    # repeat counter (RP)
+}
+MODE_BUTTONS = (("BASIC", ("RUN", "STEP")), ("UYK-7", ("RUN", "STEP")))
+MODE_DEFAULT = ("BASIC", "RUN")
 
 
 class MaintenancePanel(FrontPanel):
@@ -242,20 +289,259 @@ class MaintenancePanel(FrontPanel):
                 if not rows and title in live:
                     live[title](frame)
                 else:
-                    self.fill_box(frame, rows)
+                    widgets = self.fill_box(frame, rows)
+                    if title == "ARITHMETIC SEQUENCE":
+                        self.arith_lamps = widgets
+                    elif title == "MAIN TIMING":
+                        self.timing_lamps = widgets     # I1, I2, I3
+                    elif title == "RUN":
+                        self.run_lamp = widgets[0]      # green: a run is in progress
 
         lower = tk.Frame(body, background=PANEL_BG)
         lower.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.build_screen(lower)
         right = tk.Frame(lower, background=PANEL_BG)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        for row in LOWER_LAYOUT:
-            line = tk.Frame(right, background=PANEL_BG)
-            line.pack(side=tk.TOP, fill=tk.X)
-            for title, rows in row:
-                frame = self.box(line, title)
-                frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-                self.fill_box(frame, rows)
+        lower_live = {"BOOTSTRAP": self.build_bootstrap, "STOP": self.build_stop,
+                      "MODE": self.build_mode}
+        for boxes in LOWER_COLUMNS:
+            column = tk.Frame(right, background=PANEL_BG)
+            column.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            for title, rows in boxes:
+                frame = self.box(column, title)
+                frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+                if not rows and title in lower_live:
+                    lower_live[title](frame)
+                else:
+                    widgets = self.fill_box(frame, rows)
+                    if title == "SEQUENCE CONTROL":
+                        self.sequence_lamps = widgets   # indicators only
+                    elif title == "JUMP":
+                        self.jump_switches = {n: w for n, w in zip((1, 2, 3), widgets)}
+                    for widget in widgets:
+                        if isinstance(widget, Knob):
+                            self.speed_knob = widget
+                            widget.command = self.set_speed
+                        elif isinstance(widget, ThreeWaySwitch):
+                            handler = {"LSO START": self.start, "STOP": self.stop,
+                                       "MASTER CLEAR": self.master_clear}[widget.panel_name]
+                            widget.on_momentary = handler
+                            setattr(self, {"LSO START": "lso_start", "STOP": "stop_switch",
+                                           "MASTER CLEAR": "master_clear_switch"}
+                                    [widget.panel_name], widget)
+        # JUMP 1-3 and STOP 5-7 are the CPU's console switches (the same ones as
+        # on the main window): JC / RJC and JSC / RJSC test them.
+        self.console_switches = {**self.jump_switches, **self.stop_switches}
+        for number, switch in self.console_switches.items():
+            switch._command = lambda on, n=number: self.set_switch(n, on)
+        self.chase_index = 0
+        self._chase_job: str | None = None
+        self.arith_lamps[0].set(True)
+        self._schedule_chase()
+        self.timing_phase = 0                 # next lamp to light: 0 = I1, 1 = I2, 2 = I3
+        self.timing_pending = 0               # phases still to show
+        self.timing_seen = self.cpu_provider().cycles
+        self.after(self.TIMING_MS, self._timing_loop)
+
+    # ------------------------------------------------------------ console switches
+
+    def set_switch(self, number: int, on: bool) -> None:
+        """A JUMP or STOP toggle on the panel was flipped."""
+        switches = self.cpu_provider().switches
+        if on:
+            switches.add(number)
+        else:
+            switches.discard(number)
+        self.changed()
+
+    def refresh_console(self) -> None:
+        """Toggles follow the CPU's switch settings (they may be flipped on the main
+        window too); STOP lamp 4 = HALT, 5-7 = stopped by that stop switch."""
+        cpu = self.cpu_provider()
+        for number, switch in getattr(self, "console_switches", {}).items():
+            if switch.on != (number in cpu.switches):
+                switch.set(number in cpu.switches)
+        lit = cpu.stop_indicator if cpu.halted else None
+        for number, lamp in getattr(self, "stop_lamps", {}).items():
+            lamp.set(number == lit)
+        running = self.actions.get("RUNNING")
+        if hasattr(self, "run_lamp"):
+            self.run_lamp.set(bool(running and running()))
+
+    # ------------------------------------------------------------ SEQUENCE CONTROL
+
+    def refresh_sequence(self) -> None:
+        """SEQUENCE CONTROL lamps (labels kept as on the panel, used here for
+        another purpose): the n-th UYK-7 instruction of the current BASIC line
+        lights lamp n, INT I IA OP1 OP2 CLEAR, wrapping round after the sixth.
+        Indicators only; all off when no BASIC program is loaded."""
+        lamps = getattr(self, "sequence_lamps", None)
+        if not lamps:
+            return
+        source = self.actions.get("LINE COUNT")
+        count = source() if source else 0
+        lit = (count - 1) % len(lamps) if count else None
+        for index, lamp in enumerate(lamps):
+            lamp.set(index == lit)
+
+    # ------------------------------------------------------------ MAIN TIMING
+
+    # Every UYK-7 instruction executed (any MODE: step, run, BASIC step or run) is
+    # shown as I1 -> I2 -> I3, one lamp at a time, TIMING_MS per phase. A run executes
+    # far more instructions than can be shown, so at most TIMING_BACKLOG instructions
+    # queue up: while running, the lamps simply keep sequencing.
+    TIMING_MS = 80
+    TIMING_BACKLOG = 4
+
+    def timing_tick(self) -> None:
+        """One phase of the MAIN TIMING display (called every TIMING_MS)."""
+        cycles = self.cpu_provider().cycles
+        if cycles < self.timing_seen:             # MASTER CLEAR / new CPU: count restarted
+            self.timing_seen = cycles
+        executed = cycles - self.timing_seen
+        self.timing_seen = cycles
+        if executed:
+            # whole I1-I2-I3 sequences, keeping the one in progress in step
+            self.timing_pending = min(self.timing_pending + 3 * executed,
+                                      self.timing_pending % 3 + 3 * self.TIMING_BACKLOG)
+        if self.timing_pending:
+            for phase, lamp in enumerate(self.timing_lamps):
+                lamp.set(phase == self.timing_phase)
+            self.timing_phase = (self.timing_phase + 1) % 3
+            self.timing_pending -= 1
+        else:
+            for lamp in self.timing_lamps:
+                lamp.set(False)
+            self.timing_phase = 0
+
+    def _timing_loop(self) -> None:
+        if not self._alive:
+            return
+        try:
+            self.timing_tick()
+        finally:
+            self.after(self.TIMING_MS, self._timing_loop)
+
+    # ------------------------------------------------------------ SPEED CONTROL test
+
+    # Chaser across the ARITHMETIC SEQUENCE lamps, paced by the LSO CONTROL knob:
+    # 10 % = 1 step/s (MIN) up to 100 % = 20 steps/s (MAX), each 10 % click about
+    # x1.4 faster (geometric, so every click feels like the same change); 0 % = stopped.
+    CHASE_MIN_RATE, CHASE_MAX_RATE = 1.0, 20.0
+
+    @classmethod
+    def chase_interval_ms(cls, percent: int) -> int | None:
+        """Milliseconds per chaser step at a knob setting, or None when stopped."""
+        if percent <= 0:
+            return None
+        ratio = cls.CHASE_MAX_RATE / cls.CHASE_MIN_RATE
+        rate = cls.CHASE_MIN_RATE * ratio ** ((percent - 10) / 90)
+        return round(1000 / rate)
+
+    def set_speed(self, percent: int) -> None:
+        """Knob moved: re-time the chaser at once (no waiting out a slow step)."""
+        self._schedule_chase()
+
+    def chase_step(self) -> None:
+        """Move the single lit lamp one place to the right (wrapping round)."""
+        self.arith_lamps[self.chase_index].set(False)
+        self.chase_index = (self.chase_index + 1) % len(self.arith_lamps)
+        self.arith_lamps[self.chase_index].set(True)
+
+    def _schedule_chase(self) -> None:
+        if self._chase_job is not None:
+            self.after_cancel(self._chase_job)
+            self._chase_job = None
+        interval = self.chase_interval_ms(self.speed_knob.value)
+        if interval is not None:
+            self._chase_job = self.after(interval, self._chase_tick)
+
+    def _chase_tick(self) -> None:
+        self._chase_job = None
+        if not self._alive:
+            return
+        self.chase_step()
+        self._schedule_chase()
+
+    # ------------------------------------------------------------ BOOTSTRAP, STOP (layout)
+
+    def build_bootstrap(self, frame: tk.Frame) -> None:
+        """Selector jack with its positions 1 / 0 / 2 stacked on its left, then the
+        AUTO REC / MANUAL jack (dummies)."""
+        line = tk.Frame(frame, background=PANEL_BG)
+        line.pack(side=tk.TOP, expand=True, pady=2)
+        positions = tk.Frame(line, background=PANEL_BG)
+        positions.pack(side=tk.LEFT, padx=(0, 2))
+        for text in ("1", "0", "2"):
+            self.label(positions, text).pack(side=tk.TOP)
+        Jack(line, background=PANEL_BG).pack(side=tk.LEFT, padx=(0, 14))
+        self.item(line, "jack", "AUTO REC", "MANUAL").pack(side=tk.LEFT)
+
+    def build_mode(self, frame: tk.Frame) -> None:
+        """MODE (an intentional change from the photo): four radio push-buttons,
+        BASIC RUN / STEP and UYK-7 RUN / STEP; exactly one is lit at a time."""
+        grid = tk.Frame(frame, background=PANEL_BG)
+        grid.pack(side=tk.TOP, pady=(0, 2))
+        self.mode = MODE_DEFAULT
+        self.mode_lamps: dict[tuple[str, str], LampButton] = {}
+        for group, (system, actions) in enumerate(MODE_BUTTONS):
+            self.label(grid, system).grid(row=0, column=2 * group, columnspan=2)
+            for offset, action in enumerate(actions):
+                column = 2 * group + offset
+                grid.grid_columnconfigure(column, uniform="mode", minsize=40)
+                cell = self.item(grid, "lamp", "", action,
+                                 command=lambda m=(system, action): self.select_mode(m))
+                cell.winfo_children()[0].pack_forget()   # no blank line above the lamp:
+                # BASIC / UYK-7 sit as close above it as RUN / STEP sit below
+                cell.grid(row=1, column=column, sticky=tk.S,
+                          padx=(10 if group and not offset else 0, 0))
+                self.mode_lamps[(system, action)] = cell.widget
+
+    def select_mode(self, mode: tuple[str, str]) -> None:
+        """Radio behaviour: lighting one MODE button turns the other three off.
+
+        MODE only enables: nothing happens until LSO START is pushed down."""
+        self.mode = mode
+        self.refresh()
+
+    def start(self) -> None:
+        """LSO START pushed down (momentary): do what the MODE selection calls for,
+        the same as the main window's Run BASIC / Step BASIC line / Run / Step."""
+        action = self.actions.get(self.mode)
+        if action is not None:
+            action()
+            self.refresh()
+
+    def stop(self) -> None:
+        """STOP pushed down (momentary): end a run once the current instruction
+        (UYK-7 modes) or the current BASIC line (BASIC modes) has finished."""
+        action = self.actions.get("STOP")
+        if action is not None:
+            action(self.mode[0] == "BASIC")
+            self.refresh()
+
+    def master_clear(self) -> None:
+        """MASTER CLEAR pushed down (momentary): stop and reset the machine to the start."""
+        action = self.actions.get("MASTER CLEAR")
+        if action is not None:
+            action()
+            self.refresh()
+
+    def build_stop(self, frame: tk.Frame) -> None:
+        """One tall box: lamps 4-7 on top, toggle switches 5-7 directly under lamps 5-7."""
+        grid = tk.Frame(frame, background=PANEL_BG)
+        grid.pack(side=tk.TOP, expand=True)
+        self.stop_lamps: dict[int, LampButton] = {}
+        self.stop_switches: dict[int, ToggleSwitch] = {}
+        for column, number in enumerate((4, 5, 6, 7)):
+            grid.grid_columnconfigure(column, uniform="stop", minsize=44)
+            lamp = self.item(grid, "lamp", "", str(number))
+            lamp.grid(row=0, column=column, sticky=tk.S, pady=(2, 12))
+            self.stop_lamps[number] = lamp.widget
+            if number >= 5:
+                switch = self.item(grid, "switch", "", str(number))
+                switch.grid(row=1, column=column, sticky=tk.S)
+                self.stop_switches[number] = switch.widget
 
     # ------------------------------------------------------------ CM ADDRESS SELECT (live)
 
@@ -321,7 +607,9 @@ class MaintenancePanel(FrontPanel):
             return cpu.regs.p
         if self.register_select == "CM":
             return cpu.cmr_read(self.cm_address) & 0xFFFF_FFFF
-        return None   # D, Q, M, U, Y, R: not available yet
+        if self.register_select in CPU_REGISTERS:
+            return getattr(cpu, CPU_REGISTERS[self.register_select][0])
+        return None
 
     def toggle_register_bit(self, bit: int) -> None:
         """Pressing a Central Processor Register lamp flips that bit of the displayed
@@ -333,8 +621,13 @@ class MaintenancePanel(FrontPanel):
             cpu.regs.p = (cpu.regs.p ^ (1 << bit)) & ADDRESS_MASK
         elif self.register_select == "CM":
             cpu.cmr_write(self.cm_address, cpu.cmr_read(self.cm_address) ^ (1 << bit))
+        elif self.register_select in CPU_REGISTERS:
+            attribute, width = CPU_REGISTERS[self.register_select]
+            if bit >= width:
+                return  # wider than the register
+            setattr(cpu, attribute, getattr(cpu, attribute) ^ (1 << bit))
         else:
-            return      # D, Q, M, U, Y, R are not available yet
+            return
         self.changed()
 
     def clear_register(self) -> None:
@@ -344,8 +637,10 @@ class MaintenancePanel(FrontPanel):
             cpu.jump(0)
         elif self.register_select == "CM":
             cpu.cmr_write(self.cm_address, 0)
+        elif self.register_select in CPU_REGISTERS:
+            setattr(cpu, CPU_REGISTERS[self.register_select][0], 0)
         else:
-            return      # D, Q, M, U, Y, R are not available yet
+            return
         self.changed()
 
     # ------------------------------------------------------------ IND TEST
@@ -426,6 +721,10 @@ class MaintenancePanel(FrontPanel):
             lamp.set(bool(self.cm_address >> bit & 1))
         for name, lamp in self.select_lamps.items():
             lamp.set(name == self.register_select)
+        for mode, lamp in getattr(self, "mode_lamps", {}).items():
+            lamp.set(mode == self.mode)
+        self.refresh_sequence()
+        self.refresh_console()
         value = self.cp_value()
         for bit, copies in self.cp_lamps.items():
             lit = value is not None and bool(value >> bit & 1)
@@ -446,8 +745,9 @@ PANELS: dict[str, type[FrontPanel]] = {
 
 
 def open_panel(master: tk.Misc, cpu_provider: CpuProvider, name: str = "maintenance",
-               on_change: Callable[[], None] | None = None) -> FrontPanel:
-    return PANELS[name](master, cpu_provider, on_change)
+               on_change: Callable[[], None] | None = None,
+               actions: dict | None = None) -> FrontPanel:
+    return PANELS[name](master, cpu_provider, on_change, actions)
 
 
 def main() -> None:

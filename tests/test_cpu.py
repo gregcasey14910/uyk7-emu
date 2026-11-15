@@ -3,15 +3,13 @@ import pytest
 from uyk7 import CPU, Memory
 from uyk7.cpu import IllegalInstruction
 from uyk7.isa import (
-    FORMAT_I_MNEMONICS,
-    FORMAT_II_DISPATCH,
-    REPERTOIRE_PAGE1,
     decode,
     disassemble,
     effective_address,
     encode_format_i,
     encode_format_ii,
 )
+from uyk7.repertoire import CATALOG
 from uyk7.word import MASK, add, sub, to_word
 
 
@@ -106,10 +104,22 @@ def test_b_field_zero_means_no_indexing():
     assert effective_address(cpu, inst) == 10
 
 
-def test_indirect_bit_halts_until_implemented():
+def test_normal_indirect_address_word():
+    # i=1: address 10 holds a normal indirect word (c=10) pointing at 30 + B1
+    def setup(c):
+        c.regs.b[1] = 2
+        c.mem.write(10, (0b10 << 30) | (1 << 17) | 30)
+        c.mem.write(32, 0o777)
+
+    cpu = run_one(encode_format_i(0o10, a=0, k=3, i=1, y=10), setup)
+    assert cpu.regs.a[0] == 0o777
+
+
+def test_character_indirect_halts_until_implemented():
     cpu = CPU(Memory(64))
+    cpu.mem.write(10, 0b01 << 30)
     cpu.mem.write(0, encode_format_i(0o10, a=0, k=3, i=1, y=10))
-    with pytest.raises(IllegalInstruction, match="indirect"):
+    with pytest.raises(IllegalInstruction, match="character"):
         cpu.step()
     assert cpu.halted
 
@@ -315,12 +325,12 @@ def test_lb_ab_anb_sb():
 def test_multiply_and_divide():
     cpu = run_one(encode_format_i(0o40, a=2, k=0, y=7),
                   lambda c: c.regs.a.__setitem__(2, to_word(-6)))
-    product = (cpu.regs.a[2] << 32) | cpu.regs.a[3]
+    product = (cpu.regs.a[3] << 32) | cpu.regs.a[2]  # A3 is the high word
     assert product == (~42) & ((1 << 64) - 1)
 
     def setup(c):
-        c.regs.a[2] = 0
-        c.regs.a[3] = 47
+        c.regs.a[3] = 0   # high word of the dividend
+        c.regs.a[2] = 47  # low word
 
     cpu = run_one(encode_format_i(0o41, a=2, k=0, y=5), setup)
     assert cpu.regs.a[2] == 9
@@ -361,6 +371,32 @@ def test_format_i_sequence():
     assert cpu.regs.a[2] == sub(to_word(-7), to_word(10))
 
 
+def test_lbmp_loads_bits_17_0_into_sa_only():
+    def setup(c):
+        c.mem.write(40, 0o37700000123)  # bits 31-18 set, bits 17-0 = 123
+        c.mem.write(41, 0o12345)        # Y+1 (SPR word) must be ignored for now
+
+    cpu = run_one(encode_format_ii(f=0o05, a=2, f2=4, y=40), setup)
+    assert cpu.regs.s[2] == 0o123
+    assert cpu.regs.s[1] == 0 and cpu.regs.s[3] == 0
+    assert disassemble(encode_format_ii(f=0o05, a=2, f2=4, y=40)) == "LBMP S2, 50"
+
+
+def test_lb_and_lbmp_set_up_offsets_for_la():
+    cpu = CPU(Memory(256))
+    cpu.mem.load([
+        encode_format_i(0o20, a=1, k=0, y=0o10),         # LB   B1, =10
+        encode_format_ii(f=0o05, a=1, f2=4, y=0o300),    # LBMP S1, 300
+        encode_format_i(0o10, a=0, k=3, b=1, s=1, y=0o20),  # LA A0, 20,B1,S1 k3
+    ])
+    cpu.mem.write(0o300, 0o100)
+    cpu.mem.write(0o130, 0o777)  # 20 + 10 + 100
+    cpu.run(3)
+    assert cpu.regs.b[1] == 0o10
+    assert cpu.regs.s[1] == 0o100
+    assert cpu.regs.a[0] == 0o777
+
+
 # ---------------------------------------------------------------- disassembly
 
 
@@ -379,35 +415,13 @@ def test_format_i_disassembly(word, expected):
     assert disassemble(word) == expected
 
 
-def test_page_1_names_disassemble_as_format_ii():
-    for code, mnemonic in REPERTOIRE_PAGE1.items():
-        word = encode_format_ii(f=code >> 3, a=2, f2=code & 7, b=3, y=4)
-        assert disassemble(word).startswith(mnemonic + " ")
-
-
-def test_page_1_handlers_are_format_ii():
-    for f, f2 in FORMAT_II_DISPATCH:
-        assert f < 0o10
-        cpu = CPU(Memory(128))
-        cpu.regs.a[3] = 0x0F0F_0F0F
-        cpu.mem.write(40, 0x1234_5678)
-        cpu.mem.write(0, encode_format_ii(f=f, a=3, f2=f2, y=40))
-        cpu.step()
-        assert cpu.cycles == 1
-
-
-def test_every_implemented_format_i_opcode_executes():
-    from uyk7.isa import DISPATCH
-
-    for f in DISPATCH:
-        assert f in FORMAT_I_MNEMONICS
-        cpu = CPU(Memory(128))
-        cpu.regs.a[3] = 7
-        cpu.regs.a[4] = 9
-        cpu.mem.write(40, 0x0000_0003)
-        cpu.mem.write(0, encode_format_i(f, a=3, k=3, y=40))
-        cpu.step()
-        assert cpu.cycles == 1
+def test_format_ii_names_disassemble():
+    for entry in CATALOG:
+        if entry.fmt != "II":
+            continue
+        a = int(entry.sel.split("=")[1]) if entry.sel else 2
+        word = encode_format_ii(f=entry.f, a=a, f2=entry.sub, b=3, y=4)
+        assert disassemble(word).startswith(entry.mnemonic), entry.mnemonic
 
 
 def test_format_ii_alp_is_distinct_from_format_i_aa():
@@ -423,7 +437,9 @@ def test_format_ii_alp_is_distinct_from_format_i_aa():
     cpu.mem.write(0x25, 0x0000_005A)
     cpu.mem.write(0, alp)
     cpu.step()
-    assert cpu.regs.a[3] == add(0x0000_003F, 0x0000_001A)
+    # ALP: (Aa+1) + (Y) AND (Aa) -> Aa+1
+    assert cpu.regs.a[3] == 0x0000_003F
+    assert cpu.regs.a[4] == add(0, 0x0000_001A)
 
 
 # ---------------------------------------------------------------- misc
@@ -443,8 +459,8 @@ def test_asr_compare_state_supports_jumps():
     assert cpu.compare_result == 1
 
 
-def test_repertoire_identity_catalog_has_no_duplicate_format_keys():
-    from uyk7.isa import REPERTOIRE_IDENTITIES
-
-    keys = list(REPERTOIRE_IDENTITIES)
+def test_catalog_has_no_duplicate_codes_or_mnemonics():
+    keys = [(e.fmt, e.f, e.sub, e.sel) for e in CATALOG]
     assert len(keys) == len(set(keys))
+    names = [e.mnemonic for e in CATALOG]
+    assert len(names) == len(set(names))

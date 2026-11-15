@@ -12,7 +12,7 @@ authors = [{ name = "Greg Casey" }]
 license = { text = "MIT" }
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.5"]
+dev = ["pytest>=8", "ruff>=0.5", "openpyxl>=3.1"]
 
 [project.scripts]
 uyk7 = "uyk7.cli:main"

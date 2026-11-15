@@ -1,14 +1,18 @@
-"""Instruction formats, operand interpretation and opcode dispatch.
+"""Instruction formats, operand addressing, dispatch and disassembly.
 
-Field layouts and the k-designator table follow the AN/UYK-7 Repertoire of
-Instructions card (May 1971), page 6 ("Instruction Word Formats" and
-"Format I Instruction k-Field Interpretation").
+Formats (Repertoire card, page 6):
 
-Format I   31-26 f | 25-23 a | 22-20 k  | 19-17 b | 16 i | 15-13 s | 12-0 y
-Format II  31-26 f | 25-23 a | 22-20 f2 | 19-17 b | 16 i | 15-13 s | 12-0 y
+Format I    31-26 f | 25-23 a | 22-20 k  | 19-17 b | 16 i | 15-13 s | 12-0 y
+Format II   31-26 f | 25-23 a | 22-20 f2 | 19-17 b | 16 i | 15-13 s | 12-0 y
+Format III  31-26 f | 25-23 a | 22-21 f3 | 20 z | 19-17 b | 16 i | 15-13 s | 12-0 y
+Format IV A (halfword) 15-10 f | 9-7 a | 6-4 f4 | 3-1 b | 0 i
+Format IV B (halfword) 15-10 f | 9-7 a | 6-0 m
 
 Operand address Y = y + (Bb) + (Ss). Only the lower 16 bits of a B register
-take part in indexing; B0 does not exist, so b=0 means "no indexing".
+take part in indexing; b=0 means no indexing. With i=1 the address points to
+an indirect address word (normal c=10, or special c=00).
+
+Instruction handlers live in ops.py and register themselves here.
 """
 
 from __future__ import annotations
@@ -16,7 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
-from .word import MASK, add, is_negative, lower, negate, sub, to_int, to_word
+from .repertoire import BY_MNEMONIC, CATALOG, Entry
+from .word import MASK, SIGN, add, lower, negate, subtract_bits
 
 if TYPE_CHECKING:
     from .cpu import CPU
@@ -26,29 +31,61 @@ class IllegalInstruction(Exception):
     pass
 
 
+class FloatingPointError_(IllegalInstruction):
+    """Floating point error (class II interrupt on the real machine); halts here."""
+
+
 ADDRESS_MASK = (1 << 18) - 1
 B_MASK = (1 << 19) - 1
+MASK64 = (1 << 64) - 1
+
+
+# ---------------------------------------------------------------------------
+# Decoded instructions
 
 
 @dataclass(frozen=True)
 class Instruction:
+    """A full-word instruction (Formats I, II, III)."""
+
     raw: int
-    f: int  # function code (opcode)
-    a: int  # accumulator / register designator, bits 25-23
-    b: int  # index register designator, bits 19-17
-    y: int  # operand address displacement, bits 12-0
-    f2: int = 0  # Format II subfunction, bits 22-20 (same bits as k)
-    i: int = 0  # indirect bit
-    s: int = 0  # base register designator, bits 15-13
-    a2: int = 0  # aliases kept for older callers: a2=a, b2=b, y2=y
-    b2: int = 0
-    y2: int = 0
-    k: int = 0  # Format I operand interpretation, bits 22-20
+    f: int
+    a: int
+    b: int
+    y: int
+    f2: int = 0   # bits 22-20 (Format II subfunction; same bits as k)
+    i: int = 0
+    s: int = 0
+    k: int = 0    # bits 22-20 (Format I operand interpretation)
+    f3: int = 0   # bits 22-21 (Format III)
+    z: int = 0    # bit 20 (Format III, must be zero)
 
     @property
     def sy(self) -> int:
-        """Bits 15-0: the 16-bit constant used when k=0."""
+        """Bits 15-0, the 16-bit constant field."""
         return self.raw & 0xFFFF
+
+    @property
+    def ak(self) -> int:
+        """a and k together: a bit number (BZ/BS/BC) or CMR address (LCT...)."""
+        return (self.a << 3) | self.k
+
+
+@dataclass(frozen=True)
+class HalfInstruction:
+    """A halfword instruction (Format IV A / IV B)."""
+
+    raw: int
+    f: int
+    a: int
+    f4: int
+    b: int
+    i: int
+    m: int
+
+    @property
+    def af4(self) -> int:
+        return (self.a << 3) | self.f4
 
 
 def _field(word: int, hi: int, lo: int) -> int:
@@ -57,45 +94,64 @@ def _field(word: int, hi: int, lo: int) -> int:
 
 def decode(word: int) -> Instruction:
     word &= MASK
-    a = _field(word, 25, 23)
-    b = _field(word, 19, 17)
-    y = _field(word, 12, 0)
     k = _field(word, 22, 20)
     return Instruction(
         raw=word,
         f=_field(word, 31, 26),
-        a=a,
-        b=b,
-        y=y,
+        a=_field(word, 25, 23),
+        b=_field(word, 19, 17),
+        y=_field(word, 12, 0),
         f2=k,
         i=_field(word, 16, 16),
         s=_field(word, 15, 13),
-        a2=a,
-        b2=b,
-        y2=y,
         k=k,
+        f3=_field(word, 22, 21),
+        z=_field(word, 20, 20),
     )
+
+
+def decode_half(half: int) -> HalfInstruction:
+    half &= 0xFFFF
+    return HalfInstruction(
+        raw=half,
+        f=_field(half, 15, 10),
+        a=_field(half, 9, 7),
+        f4=_field(half, 6, 4),
+        b=_field(half, 3, 1),
+        i=half & 1,
+        m=_field(half, 6, 0),
+    )
+
+
+def is_half_opcode(f: int) -> bool:
+    return f >= 0o60
+
+
+# ---------------------------------------------------------------------------
+# Encoders
+
+
+def _check3(**fields: int) -> None:
+    for name, value in fields.items():
+        if not 0 <= value < 8:
+            raise ValueError(f"{name} field must fit in 3 bits")
 
 
 def encode_format_i(code: int, a: int = 0, b: int = 0, y: int = 0,
                     k: int = 3, i: int = 0, s: int = 0) -> int:
     """Encode Format I: f | a | k | b | i | s | y.
 
-    k defaults to 3 (whole word from memory). With k=0 the operand is the
-    16-bit constant formed by s and y; pass the constant as ``y`` (up to
-    0o177777) and leave ``s`` at 0.
+    k defaults to 3 (whole word). With k=0 the operand is the 16-bit constant
+    in bits 15-0: pass it as ``y`` (up to 0o177777) with s=0 and i=0.
     """
     if not 0 <= code < 64:
         raise ValueError("function code must fit in 6 bits")
-    if not 0 <= a < 8 or not 0 <= b < 8 or not 0 <= s < 8 or not 0 <= k < 8:
-        raise ValueError("a, b, s and k fields must fit in 3 bits")
+    _check3(a=a, b=b, s=s, k=k)
     if i not in (0, 1):
         raise ValueError("indirect bit must be 0 or 1")
     if k == 0:
-        if s or not 0 <= y <= 0xFFFF:
-            raise ValueError("k=0 constant must fit in 16 bits (sy)")
-        if i:
-            raise ValueError("k=0 constant occupies bit 15; i must be 0")
+        if s or i or not 0 <= y <= 0xFFFF:
+            raise ValueError("k=0 constant must fit in 16 bits (sy) with i=0")
         low = y
     else:
         if not 0 <= y < (1 << 13):
@@ -105,132 +161,317 @@ def encode_format_i(code: int, a: int = 0, b: int = 0, y: int = 0,
 
 
 def encode_format_ii(f: int, a: int, f2: int, b: int = 0, indirect: int = 0,
-                     s: int = 0, y: int = 0) -> int:
-    """Encode Format II: f | a | f2 | b | i | s | y."""
+                     s: int = 0, y: int = 0, sy: int | None = None) -> int:
+    """Encode Format II: f | a | f2 | b | i | s | y (or a 16-bit ``sy``)."""
     if not 0 <= f < 64:
         raise ValueError("function code must fit in 6 bits")
-    if not 0 <= a < 8 or not 0 <= f2 < 8:
-        raise ValueError("Format II a and f2 fields must fit in 3 bits")
-    if not 0 <= b < 8 or not 0 <= s < 8:
-        raise ValueError("Format II b and s fields must fit in 3 bits")
+    _check3(a=a, f2=f2, b=b, s=s)
     if indirect not in (0, 1):
         raise ValueError("indirect bit must be 0 or 1")
-    if not 0 <= y < (1 << 13):
-        raise ValueError("Format II Y/displacement must fit in 13 bits")
-    return ((f & 0x3F) << 26) | ((a & 7) << 23) | ((f2 & 7) << 20) | \
-        ((b & 7) << 17) | (indirect << 16) | ((s & 7) << 13) | y
+    if sy is not None:
+        if not 0 <= sy <= 0xFFFF:
+            raise ValueError("sy must fit in 16 bits")
+        low = sy
+    else:
+        if not 0 <= y < (1 << 13):
+            raise ValueError("Format II y must fit in 13 bits")
+        low = (indirect << 16) | (s << 13) | y
+    return (f << 26) | (a << 23) | (f2 << 20) | (b << 17) | low
 
 
-# Page 1 of the card. The printed code "01 5" means f=01, f2=5, which reads
-# as the octal key 0o15 here: key = (f << 3) | f2. These are Format II.
-REPERTOIRE_PAGE1: dict[int, str] = {
-    0o10: "OR",
-    0o11: "SC",
-    0o12: "MS",
-    0o13: "XOR",
-    0o14: "ALP",
-    0o15: "LLP",
-    0o16: "NLP",
-    0o17: "LLPN",
-    0o20: "CNT",
-    0o22: "XR",
-    0o23: "XRL",
-    0o24: "SLP",
-    0o25: "SSUM",
-    0o26: "SDIF",
-    0o27: "DS",
-    0o30: "ROR",
-    0o31: "RSC",
-    0o32: "RMS",
-    0o33: "RXOR",
-    0o34: "RALP",
-    0o35: "RLP",
-    0o36: "RNLP",
-    0o37: "TSF",
-    0o50: "DL",
-    0o51: "DA",
-    0o52: "DAN",
-    0o53: "DC",
-    0o54: "LBMP",
-    0o60: "FA",
-    0o61: "FAN",
-    0o62: "FM",
-    0o63: "FD",
-    0o64: "FAR",
-    0o65: "FANR",
-    0o66: "FMR",
-    0o67: "FDR",
+def encode_format_iii(f: int, a: int, f3: int, b: int = 0, i: int = 0,
+                      s: int = 0, y: int = 0, sy: int | None = None) -> int:
+    """Encode Format III: f | a | f3 | z=0 | b | i | s | y (or a 16-bit ``sy``)."""
+    if f not in (0o50, 0o51, 0o52, 0o53):
+        raise ValueError("Format III function codes are 50-53")
+    _check3(a=a, b=b, s=s)
+    if not 0 <= f3 < 4:
+        raise ValueError("f3 must fit in 2 bits")
+    if sy is not None:
+        if not 0 <= sy <= 0xFFFF:
+            raise ValueError("sy must fit in 16 bits")
+        low = sy
+    else:
+        if not 0 <= y < (1 << 13):
+            raise ValueError("Format III y must fit in 13 bits")
+        low = (i << 16) | (s << 13) | y
+    return (f << 26) | (a << 23) | (f3 << 21) | (b << 17) | low
+
+
+def encode_format_iv_a(f: int, a: int = 0, f4: int = 0, b: int = 0, i: int = 0) -> int:
+    """Encode a Format IV A halfword: f | a | f4 | b | i (16 bits)."""
+    if not 0o60 <= f < 0o100:
+        raise ValueError("Format IV function codes are 60-77")
+    _check3(a=a, f4=f4, b=b)
+    return (f << 10) | (a << 7) | (f4 << 4) | (b << 1) | (i & 1)
+
+
+def encode_format_iv_b(f: int, a: int = 0, count: int | None = None,
+                       by_b: int | None = None, by_a: int | None = None) -> int:
+    """Encode a Format IV B shift halfword: shift by count, by (Bb) or by (Ab)."""
+    if not 0o62 <= f <= 0o67:
+        raise ValueError("Format IV B shift codes are 62-67")
+    _check3(a=a)
+    if count is not None:
+        if not 0 <= count < 64:
+            raise ValueError("shift count must be 0-63")
+        m = count
+    elif by_b is not None:
+        _check3(b=by_b)
+        m = 0b1000000 | (by_b << 1)
+    elif by_a is not None:
+        _check3(b=by_a)
+        m = 0b1100000 | (by_a << 1)
+    else:
+        raise ValueError("give count, by_b or by_a")
+    return (f << 10) | (a << 7) | m
+
+
+HNO = encode_format_iv_a(0o74, 0, 3, 0)  # HLB B0, B0
+
+
+def pack_halves(upper: int, lower_half: int = HNO) -> int:
+    """Put two halfword instructions in one word (lower defaults to HNO)."""
+    return ((upper & 0xFFFF) << 16) | (lower_half & 0xFFFF)
+
+
+# ---------------------------------------------------------------------------
+# Catalog lookup
+
+
+def _a_matches(sel: str | None, a: int, i: int) -> bool:
+    if sel is None:
+        return True
+    name, value = sel.split("=")
+    field = a if name == "a" else i
+    if "-" in value:
+        lo, hi = value.split("-")
+        return int(lo) <= field <= int(hi)
+    return field == int(value)
+
+
+_WORD_INDEX: dict[tuple[int, int | None], list[Entry]] = {}
+_HALF_INDEX: dict[tuple[int, int | None], list[Entry]] = {}
+for _entry in CATALOG:
+    if _entry.fmt.startswith("IV"):
+        _HALF_INDEX.setdefault((_entry.f, _entry.sub), []).append(_entry)
+    else:
+        _WORD_INDEX.setdefault((_entry.f, _entry.sub), []).append(_entry)
+
+
+def lookup(inst: Instruction) -> Entry | None:
+    """Catalog entry for a full-word instruction, or None if undefined."""
+    if 0o01 <= inst.f <= 0o07:
+        key = (inst.f, inst.f2)
+    elif 0o50 <= inst.f <= 0o53:
+        key = (inst.f, inst.f3)
+    else:
+        key = (inst.f, None)
+    for entry in _WORD_INDEX.get(key, []):
+        if _a_matches(entry.sel, inst.a, inst.i):
+            return entry
+    return None
+
+
+def lookup_half(half: HalfInstruction) -> Entry | None:
+    sub = half.f4 if half.f in (0o70, 0o71, 0o74, 0o77) else None
+    for entry in _HALF_INDEX.get((half.f, sub), []):
+        if _a_matches(entry.sel, half.a, half.i):
+            return entry
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Operand addressing
+
+
+def index_value(cpu: "CPU", b: int) -> int:
+    """Lower 16 bits of Bb; b=0 means no indexing."""
+    return lower(cpu.regs.b[b]) if b else 0
+
+
+def _base(cpu: "CPU", s: int) -> int:
+    return cpu.regs.s[s] & ADDRESS_MASK
+
+
+def resolve_address(cpu: "CPU", b: int, s: int, y: int, i: int) -> int:
+    """Y = y + (Bb) + (Ss), following indirect address words while i=1."""
+    address = (y + index_value(cpu, b) + _base(cpu, s)) & ADDRESS_MASK
+    depth = 0
+    while i:
+        depth += 1
+        if depth > 64:
+            raise IllegalInstruction("indirect addressing chain longer than 64")
+        word = cpu.mem.read(address)
+        c = word >> 30
+        if c == 0b10:  # normal indirect: c | w | p | b | i | s | y
+            width, position = _field(word, 29, 25), _field(word, 24, 20)
+            if width or position:
+                raise IllegalInstruction("partial-word indirect (w/p fields) not implemented")
+            b, i, s, y = _field(word, 19, 17), _field(word, 16, 16), _field(word, 15, 13), \
+                _field(word, 12, 0)
+            address = (y + index_value(cpu, b) + _base(cpu, s)) & ADDRESS_MASK
+        elif c == 0b00:  # special indirect: c | c1 | x | b | i | d
+            c1, b, i, d = _field(word, 29, 29), _field(word, 19, 17), _field(word, 16, 16), \
+                word & 0xFFFF
+            if c1 == 0:
+                address = (d + _base(cpu, b)) & ADDRESS_MASK
+            else:
+                b_value = cpu.regs.b[b] if b else 0
+                address = (d + lower(b_value) + _base(cpu, (b_value >> 16) & 7)) & ADDRESS_MASK
+        else:
+            raise IllegalInstruction("character indirect addressing (c=01/11) not implemented")
+    return address
+
+
+def effective_address(cpu: "CPU", inst: Instruction) -> int:
+    return resolve_address(cpu, inst.b, inst.s, inst.y, inst.i)
+
+
+def add16(x: int, y: int) -> int:
+    """16-bit ones' complement add (subtractive adder, x + (-x) = +0)."""
+    return subtract_bits(x, ~y, 16)
+
+
+def constant_plus_b(cpu: "CPU", inst: Instruction) -> int:
+    """sy + (Bb) as a 16-bit ones' complement sum (used by k=0, XS, JS, AEI...)."""
+    return add16(inst.sy, index_value(cpu, inst.b))
+
+
+def sign_extend_16(value: int) -> int:
+    value &= 0xFFFF
+    return value | 0xFFFF_0000 if value & 0x8000 else value
+
+
+# k -> (shift, width, sign_extend) for k = 1..7 (Table 4-1)
+K_FIELDS: dict[int, tuple[int, int, bool]] = {
+    1: (0, 16, True),
+    2: (16, 16, True),
+    3: (0, 32, False),
+    4: (0, 8, False),
+    5: (8, 8, False),
+    6: (16, 8, False),
+    7: (24, 8, False),
 }
 
-# Format I instructions (page 1 bottom and page 2 of the card), keyed by f.
-FORMAT_I_MNEMONICS: dict[int, str] = {
-    0o10: "LA", 0o11: "LXB", 0o12: "LDIF", 0o13: "ANA",
-    0o14: "AA", 0o15: "LSUM", 0o16: "LNA", 0o17: "LM",
-    0o20: "LB", 0o21: "AB", 0o22: "ANB", 0o23: "SB",
-    0o24: "SA", 0o25: "SXB", 0o26: "SNA", 0o27: "SM",
-    0o32: "BZ", 0o33: "BS", 0o34: "RA", 0o35: "RI",
-    0o36: "RAN", 0o37: "RD", 0o40: "M", 0o41: "D",
-    0o42: "BC", 0o43: "CXI", 0o44: "C", 0o45: "CL",
-    0o46: "CM", 0o47: "CG", 0o54: "LCT", 0o55: "LCI",
-}
 
-# Kept for callers that used the old name; same contents minus page-1 codes.
-REPERTOIRE_PAGE2: dict[int, str] = {
-    f: m for f, m in FORMAT_I_MNEMONICS.items() if f >= 0o14
-}
-
-# Format I instructions whose a field names a B register.
-_B_REGISTER_OPS = {0o20, 0o21, 0o22, 0o23, 0o43}
+def read_operand(cpu: "CPU", inst: Instruction) -> int:
+    """Normal Read (memory to arithmetic), Table 4-1."""
+    if inst.k == 0:
+        return sign_extend_16(constant_plus_b(cpu, inst))
+    shift, width, signed = K_FIELDS[inst.k]
+    value = (cpu.mem.read(effective_address(cpu, inst)) >> shift) & ((1 << width) - 1)
+    return sign_extend_16(value) if signed else value
 
 
-@dataclass(frozen=True)
-class RepertoireIdentity:
-    page: int
-    format: str
-    function: int
-    subfunction: int | None = None
-    selector: int | None = None
-    mnemonic: str = ""
+def require_memory_k(inst: Instruction) -> None:
+    if inst.k == 0:
+        raise IllegalInstruction(f"k=0 is not used for store/replace (opcode {inst.f:o})")
 
 
-REPERTOIRE_IDENTITIES: dict[
-    tuple[str, int, int | None, int | None], RepertoireIdentity
-] = {}
+def write_word(cpu: "CPU", address: int, value: int) -> None:
+    cpu.mem.write(address, value)
+    cpu.last_store = value & MASK
 
 
-def register_identity(
-    page: int,
-    format_name: str,
-    function: int,
-    mnemonic: str,
-    subfunction: int | None = None,
-    selector: int | None = None,
-) -> RepertoireIdentity:
-    identity = RepertoireIdentity(
-        page=page,
-        format=format_name,
-        function=function,
-        subfunction=subfunction,
-        selector=selector,
-        mnemonic=mnemonic,
-    )
-    key = (format_name, function, subfunction, selector)
-    if key in REPERTOIRE_IDENTITIES:
-        raise ValueError(f"opcode conflict: {identity}")
-    REPERTOIRE_IDENTITIES[key] = identity
-    return identity
+def store_operand(cpu: "CPU", inst: Instruction, value: int) -> None:
+    """Normal Store (arithmetic to memory), Table 4-1; other bits unchanged."""
+    require_memory_k(inst)
+    address = effective_address(cpu, inst)
+    shift, width, _ = K_FIELDS[inst.k]
+    field_mask = ((1 << width) - 1) << shift
+    old = cpu.mem.read(address)
+    write_word(cpu, address, (old & ~field_mask) | ((value << shift) & field_mask))
 
 
-for _key, _mnemonic in REPERTOIRE_PAGE1.items():
-    register_identity(1, "II", _key >> 3, _mnemonic, subfunction=_key & 7)
-for _f, _mnemonic in FORMAT_I_MNEMONICS.items():
-    register_identity(1 if _f < 0o14 else 2, "I", _f, _mnemonic)
-for _f2, _mnemonic in enumerate(("JEP", "JOP", "DJZ", "DJNZ")):
-    register_identity(2, "III", 0o50, _mnemonic, subfunction=_f2)
-for _f2, _mnemonic in enumerate(("JP", "JN", "JZ", "JNZ")):
-    register_identity(2, "III", 0o51, _mnemonic, subfunction=_f2)
-for _f2, _mnemonic in enumerate(("LBJ", "JBNZ", "JS", "JL")):
-    register_identity(2, "III", 0o52, _mnemonic, subfunction=_f2)
+# ---------------------------------------------------------------------------
+# Ones' complement arithmetic with the overflow designator
+
+
+def add_od(cpu: "CPU", x: int, y: int) -> int:
+    result = add(x, y)
+    if not ((x ^ y) & SIGN) and ((result ^ x) & SIGN):
+        cpu.overflow = True
+    return result
+
+
+def sub_od(cpu: "CPU", x: int, y: int) -> int:
+    return add_od(cpu, x, negate(y))
+
+
+def to_int64(high: int, low: int) -> int:
+    value = ((high & MASK) << 32) | (low & MASK)
+    return -((~value) & MASK64) if value >> 63 else value
+
+
+def from_int64(value: int) -> tuple[int, int]:
+    word = value & MASK64 if value >= 0 else (~(-value)) & MASK64
+    return (word >> 32) & MASK, word & MASK
+
+
+def add64_od(cpu: "CPU", x: int, y: int) -> int:
+    """64-bit ones' complement add of raw 64-bit patterns (subtractive adder)."""
+    total = subtract_bits(x, ~y, 64)
+    if not ((x ^ y) >> 63) and ((total ^ x) >> 63):
+        cpu.overflow = True
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Dispatch
+
+WordHandler = Callable[["CPU", Instruction], None]
+HalfHandler = Callable[["CPU", HalfInstruction], None]
+WORD_HANDLERS: dict[str, WordHandler] = {}
+HALF_HANDLERS: dict[str, HalfHandler] = {}
+
+
+def handler(*mnemonics: str) -> Callable[[Callable], Callable]:
+    """Register a handler for one or more catalog mnemonics."""
+
+    def register(fn: Callable) -> Callable:
+        for mnemonic in mnemonics:
+            entry = BY_MNEMONIC[mnemonic]
+            table = HALF_HANDLERS if entry.fmt.startswith("IV") else WORD_HANDLERS
+            if mnemonic in table:
+                raise ValueError(f"{mnemonic} already registered")
+            table[mnemonic] = fn
+        return fn
+
+    return register
+
+
+def _privilege(cpu: "CPU", entry: Entry, cmr_address: int | None = None) -> None:
+    if entry.privileged in ("*", "**"):
+        cpu.check_privileged(entry.mnemonic)
+    elif entry.privileged == "check" and cmr_address is not None:
+        if (cmr_address & 0o70) in (0o20, 0o60, 0o70):
+            cpu.check_privileged(entry.mnemonic)
+
+
+def execute_word(cpu: "CPU", word: int) -> Entry:
+    """Execute one full-word instruction (P already points past it)."""
+    inst = decode(word)
+    entry = lookup(inst)
+    if entry is None or entry.mnemonic not in WORD_HANDLERS:
+        raise IllegalInstruction(f"opcode {inst.f:o} (word {word & MASK:011o}) is not defined")
+    if entry.fmt == "III" and inst.z:
+        raise IllegalInstruction(f"{entry.mnemonic}: z bit (20) must be zero")
+    _privilege(cpu, entry, inst.ak if entry.mnemonic in ("LCT", "SCT") else None)
+    WORD_HANDLERS[entry.mnemonic](cpu, inst)
+    return entry
+
+
+def execute_half(cpu: "CPU", half: int) -> Entry:
+    """Execute one halfword instruction (Format IV)."""
+    inst = decode_half(half)
+    entry = lookup_half(inst) if is_half_opcode(inst.f) else None
+    if entry is None or entry.mnemonic not in HALF_HANDLERS:
+        raise IllegalInstruction(f"halfword {half & 0xFFFF:06o} is not a defined Format IV "
+                                 "instruction")
+    _privilege(cpu, entry, inst.af4 if entry.mnemonic in ("HSCT", "HLCT") else None)
+    HALF_HANDLERS[entry.mnemonic](cpu, inst)
+    return entry
 
 
 # ---------------------------------------------------------------------------
@@ -238,493 +479,87 @@ for _f2, _mnemonic in enumerate(("LBJ", "JBNZ", "JS", "JL")):
 
 
 def _address_text(inst: Instruction) -> str:
-    text = f"{inst.y:o}"
+    text = ("*" if inst.i else "") + f"{inst.y:o}"
     if inst.b:
         text += f",B{inst.b}"
     if inst.s:
         text += f",S{inst.s}"
-    if inst.i:
-        text += ",*"
     return text
 
 
-def disassemble(word: int) -> str:
-    """Return an assembly-style representation of one instruction word."""
+def _sy_text(inst: Instruction) -> str:
+    return f"={inst.sy:o}" + (f"+B{inst.b}" if inst.b else "")
+
+
+_B_REGISTER_OPS = {"LB", "AB", "ANB", "SB", "CXI", "LBJ", "JBNZ"}
+_NO_REGISTER_OPS = {"JNF", "JOF", "JNE", "JE", "JG", "JGE", "JLT", "JLE", "JNW", "JW",
+                    "RJ", "J", "JL"}
+
+
+def disassemble_word(word: int) -> str:
     inst = decode(word)
-
-    if inst.f < 0o10:
-        mnemonic = REPERTOIRE_PAGE1.get((inst.f << 3) | inst.f2)
-        if mnemonic:
-            return f"{mnemonic} A{inst.a}, {_address_text(inst)}"
-        return f"DATA {word:011o}"
-
-    mnemonic = FORMAT_I_MNEMONICS.get(inst.f)
-    if mnemonic:
-        reg = "B" if inst.f in _B_REGISTER_OPS else "A"
+    entry = lookup(inst)
+    if entry is None:
+        return f"DATA {word & MASK:011o}"
+    m = entry.mnemonic
+    if m in ("BZ", "BS", "BC"):
+        return f"{m} {inst.ak}, {_address_text(inst)}"
+    if m in ("LCT", "LCI", "SCT", "SCI"):
+        return f"{m} CMR{inst.ak:o}, {_address_text(inst)}"
+    if m in ("XS", "IPI", "JS"):
+        return f"{m} {_sy_text(inst)}"
+    if m in ("AEI", "PEI", "LIM"):
+        return f"{m} IOC{inst.a}, {_sy_text(inst)}"
+    if m == "IO":
+        return f"IO IOC{inst.a}, {_address_text(inst)}"
+    if m == "RP":
+        return f"RP {inst.a}, {_sy_text(inst)}"
+    if m == "IR":
+        return "IR"
+    if m in ("RJC", "RJSC", "JC", "JSC"):
+        return f"{m} {inst.a}, {_address_text(inst)}"
+    if m in _NO_REGISTER_OPS:
+        return f"{m} {_address_text(inst)}"
+    if m == "LBMP":
+        return f"LBMP S{inst.a}, {_address_text(inst)}"
+    reg = "B" if m in _B_REGISTER_OPS else "A"
+    if entry.fmt == "I":
         if inst.k == 0:
-            operand = f"={inst.sy:o}"
-            if inst.b:
-                operand += f"+B{inst.b}"
-            return f"{mnemonic} {reg}{inst.a}, {operand}"
-        return f"{mnemonic} {reg}{inst.a}, {_address_text(inst)} k{inst.k}"
-
-    return f"DATA {word:011o}"
-
-
-# ---------------------------------------------------------------------------
-# Operand addressing and k-field interpretation
-
-
-def _index(cpu: "CPU", b: int) -> int:
-    """Lower 16 bits of Bb; b=0 means no indexing (there is no B0)."""
-    return lower(cpu.regs.b[b]) if b else 0
-
-
-def effective_address(cpu: "CPU", inst: Instruction) -> int:
-    """Y = y + (Bb) + (Ss)."""
-    if inst.i:
-        raise IllegalInstruction("indirect addressing (i=1) is not implemented yet")
-    return (inst.y + _index(cpu, inst.b) + (cpu.regs.s[inst.s] & ADDRESS_MASK)) \
-        & ADDRESS_MASK
-
-
-def _sign_extend_16(value: int) -> int:
-    value &= 0xFFFF
-    return value | 0xFFFF_0000 if value & 0x8000 else value
-
-
-def _add16(x: int, y: int) -> int:
-    """16-bit ones' complement add with end-around carry."""
-    total = (x & 0xFFFF) + (y & 0xFFFF)
-    if total > 0xFFFF:
-        total = (total + 1) & 0xFFFF
-    return total
-
-
-# k -> (shift, width, sign_extend) for k = 1..7
-_K_FIELDS: dict[int, tuple[int, int, bool]] = {
-    1: (0, 16, True),    # Y 15-0  -> A 15-0, sign extended
-    2: (16, 16, True),   # Y 31-16 -> A 15-0, sign extended
-    3: (0, 32, False),   # Y 31-0  -> A 31-0
-    4: (0, 8, False),    # Y 7-0   -> A 7-0, zero extended
-    5: (8, 8, False),    # Y 15-8  -> A 7-0, zero extended
-    6: (16, 8, False),   # Y 23-16 -> A 7-0, zero extended
-    7: (24, 8, False),   # Y 31-24 -> A 7-0, zero extended
-}
-
-
-def read_operand(cpu: "CPU", inst: Instruction) -> int:
-    """Memory-to-arithmetic operand (Read column of the k-field table)."""
-    if inst.k == 0:
-        # sy sign extended + (Bb) -> A 15-0, sign extended
-        return _sign_extend_16(_add16(inst.sy, _index(cpu, inst.b)))
-    shift, width, signed = _K_FIELDS[inst.k]
-    value = (cpu.mem.read(effective_address(cpu, inst)) >> shift) & ((1 << width) - 1)
-    if signed:
-        return _sign_extend_16(value)
-    return value
-
-
-def _require_memory_k(inst: Instruction) -> None:
-    if inst.k == 0:
-        raise IllegalInstruction(
-            f"k=0 is not used for store/replace (opcode {inst.f:o})"
-        )
-
-
-def store_operand(cpu: "CPU", inst: Instruction, value: int) -> None:
-    """Arithmetic-to-memory store (Store column); unselected bits unchanged."""
-    _require_memory_k(inst)
-    address = effective_address(cpu, inst)
-    shift, width, _ = _K_FIELDS[inst.k]
-    if inst.k in (1, 4):
-        source_width = width
-    elif inst.k == 2:
-        source_width = 16  # A 15-0 -> Y 31-16
-    elif inst.k == 3:
-        source_width = 32
-    else:
-        source_width = 8   # A 7-0 -> selected byte
-    field_mask = ((1 << source_width) - 1) << shift
-    old = cpu.mem.read(address)
-    new = (old & ~field_mask) | ((value << shift) & field_mask)
-    cpu.mem.write(address, new)
-
-
-def _replace(cpu: "CPU", inst: Instruction, compute: Callable[[int], int],
-             destination: int) -> None:
-    """Replace instructions: read with k, compute, store to Y and A."""
-    _require_memory_k(inst)
-    result = compute(read_operand(cpu, inst)) & MASK
-    store_operand(cpu, inst, result)
-    cpu.regs.a[destination] = result
-
-
-def _next(a: int) -> int:
-    return (a + 1) & 7
-
-
-def _increment_b(cpu: "CPU", b: int) -> None:
-    """Bb + 1 -> Bb on the lower 16 bits; the upper 3 bits are kept."""
-    value = cpu.regs.b[b]
-    cpu.regs.b[b] = (value & ~0xFFFF & B_MASK) | ((value + 1) & 0xFFFF)
-
-
-def _magnitude(word: int) -> int:
-    return negate(word) if is_negative(word) else word & MASK
-
-
-# ---------------------------------------------------------------------------
-# Dispatch tables
-
-Handler = Callable[["CPU", Instruction], None]
-DISPATCH: dict[int, Handler] = {}
-FORMAT_II_DISPATCH: dict[tuple[int, int], Handler] = {}
-
-
-def opcode(code: int, mnemonic: str) -> Callable[[Handler], Handler]:
-    def register(fn: Handler) -> Handler:
-        if code in DISPATCH:
-            raise ValueError(f"opcode {code:o} already registered")
-        fn.mnemonic = mnemonic  # type: ignore[attr-defined]
-        DISPATCH[code] = fn
-        return fn
-
-    return register
-
-
-def format_ii_opcode(f: int, f2: int, mnemonic: str) -> Callable[[Handler], Handler]:
-    def register(fn: Handler) -> Handler:
-        key = (f, f2)
-        if key in FORMAT_II_DISPATCH:
-            raise ValueError(f"Format II opcode {f:o},{f2:o} already registered")
-        fn.mnemonic = mnemonic  # type: ignore[attr-defined]
-        FORMAT_II_DISPATCH[key] = fn
-        return fn
-
-    return register
-
-
-def page1(code: int, mnemonic: str) -> Callable[[Handler], Handler]:
-    """Register a page-1 instruction by its printed code, e.g. 0o15 = f01/f2 5."""
-    return format_ii_opcode(code >> 3, code & 7, mnemonic)
-
-
-# ---------------------------------------------------------------------------
-# Format I instructions (k-field operand interpretation)
-
-
-@opcode(0o10, "LA")
-def load_a(cpu: "CPU", inst: Instruction) -> None:
-    """Y -> Aa"""
-    cpu.regs.a[inst.a] = read_operand(cpu, inst)
-
-
-@opcode(0o11, "LXB")
-def load_a_and_index_b(cpu: "CPU", inst: Instruction) -> None:
-    """Y -> Aa; (Bb) + 1 -> Bb"""
-    cpu.regs.a[inst.a] = read_operand(cpu, inst)
-    _increment_b(cpu, inst.b)
-
-
-@opcode(0o12, "LDIF")
-def load_difference(cpu: "CPU", inst: Instruction) -> None:
-    """Y - (Aa) -> Aa+1; (Aa) unchanged"""
-    cpu.regs.a[_next(inst.a)] = sub(read_operand(cpu, inst), cpu.regs.a[inst.a])
-
-
-@opcode(0o13, "ANA")
-def subtract_a(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) - Y -> Aa"""
-    cpu.regs.a[inst.a] = sub(cpu.regs.a[inst.a], read_operand(cpu, inst))
-
-
-@opcode(0o14, "AA")
-def add_a(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) + Y -> Aa"""
-    cpu.regs.a[inst.a] = add(cpu.regs.a[inst.a], read_operand(cpu, inst))
-
-
-@opcode(0o15, "LSUM")
-def load_sum(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) + Y -> Aa+1; (Aa) unchanged"""
-    cpu.regs.a[_next(inst.a)] = add(cpu.regs.a[inst.a], read_operand(cpu, inst))
-
-
-@opcode(0o16, "LNA")
-def load_negative(cpu: "CPU", inst: Instruction) -> None:
-    """Y' -> Aa"""
-    cpu.regs.a[inst.a] = negate(read_operand(cpu, inst))
-
-
-@opcode(0o17, "LM")
-def load_magnitude(cpu: "CPU", inst: Instruction) -> None:
-    """|Y| -> Aa"""
-    cpu.regs.a[inst.a] = _magnitude(read_operand(cpu, inst))
-
-
-@opcode(0o20, "LB")
-def load_b(cpu: "CPU", inst: Instruction) -> None:
-    """Y -> Ba"""
-    cpu.regs.b[inst.a] = read_operand(cpu, inst) & B_MASK
-
-
-@opcode(0o21, "AB")
-def add_b(cpu: "CPU", inst: Instruction) -> None:
-    """(Ba) + Y -> Ba; Ba zero extended (result kept in the lower 16 bits)"""
-    value = cpu.regs.b[inst.a]
-    total = add(lower(value), read_operand(cpu, inst))
-    cpu.regs.b[inst.a] = (value & ~0xFFFF & B_MASK) | lower(total)
-
-
-@opcode(0o22, "ANB")
-def subtract_b(cpu: "CPU", inst: Instruction) -> None:
-    """(Ba) - Y -> Ba; Ba zero extended (result kept in the lower 16 bits)"""
-    value = cpu.regs.b[inst.a]
-    total = sub(lower(value), read_operand(cpu, inst))
-    cpu.regs.b[inst.a] = (value & ~0xFFFF & B_MASK) | lower(total)
-
-
-@opcode(0o23, "SB")
-def store_b(cpu: "CPU", inst: Instruction) -> None:
-    """(Ba) -> Y"""
-    store_operand(cpu, inst, cpu.regs.b[inst.a] & B_MASK)
-
-
-@opcode(0o24, "SA")
-def store_a(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) -> Y"""
-    store_operand(cpu, inst, cpu.regs.a[inst.a])
-
-
-@opcode(0o25, "SXB")
-def store_a_and_index_b(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) -> Y; (Bb) + 1 -> Bb"""
-    store_operand(cpu, inst, cpu.regs.a[inst.a])
-    _increment_b(cpu, inst.b)
-
-
-@opcode(0o26, "SNA")
-def store_negative(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa)' -> Y"""
-    store_operand(cpu, inst, negate(cpu.regs.a[inst.a]))
-
-
-@opcode(0o27, "SM")
-def store_magnitude(cpu: "CPU", inst: Instruction) -> None:
-    """|(Aa)| -> Y"""
-    store_operand(cpu, inst, _magnitude(cpu.regs.a[inst.a]))
-
-
-@opcode(0o34, "RA")
-def replace_add(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) + Y -> Aa+1 & Y; (Aa) unchanged"""
-    _replace(cpu, inst, lambda y: add(cpu.regs.a[inst.a], y), _next(inst.a))
-
-
-@opcode(0o35, "RI")
-def replace_increment(cpu: "CPU", inst: Instruction) -> None:
-    """Y + 1 -> Aa & Y"""
-    _replace(cpu, inst, lambda y: add(y, 1), inst.a)
-
-
-@opcode(0o36, "RAN")
-def replace_subtract(cpu: "CPU", inst: Instruction) -> None:
-    """Y - (Aa) -> Aa+1 & Y; (Aa) unchanged"""
-    _replace(cpu, inst, lambda y: sub(y, cpu.regs.a[inst.a]), _next(inst.a))
-
-
-@opcode(0o37, "RD")
-def replace_decrement(cpu: "CPU", inst: Instruction) -> None:
-    """Y - 1 -> Aa & Y"""
-    _replace(cpu, inst, lambda y: sub(y, 1), inst.a)
-
-
-@opcode(0o40, "M")
-def multiply_a(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa) * Y -> Aa+1, Aa  (Aa = most significant, Aa+1 = least)"""
-    product = to_int(cpu.regs.a[inst.a]) * to_int(read_operand(cpu, inst))
-    double = product & ((1 << 64) - 1) if product >= 0 else (~(-product)) & ((1 << 64) - 1)
-    cpu.regs.a[inst.a] = (double >> 32) & MASK
-    cpu.regs.a[_next(inst.a)] = double & MASK
-
-
-@opcode(0o41, "D")
-def divide_a(cpu: "CPU", inst: Instruction) -> None:
-    """(Aa, Aa+1) / Y -> Aa; remainder -> Aa+1. Overflow leaves A unchanged."""
-    high = cpu.regs.a[inst.a]
-    low = cpu.regs.a[_next(inst.a)]
-    double = (high << 32) | low
-    if double >> 63:
-        dividend = -((~double) & ((1 << 64) - 1))
-    else:
-        dividend = double
-    divisor = to_int(read_operand(cpu, inst))
-    if divisor == 0:
-        cpu.overflow = True
-        return
-    quotient = abs(dividend) // abs(divisor)
-    remainder = abs(dividend) % abs(divisor)
-    if (dividend < 0) != (divisor < 0):
-        quotient = -quotient
-    if dividend < 0:
-        remainder = -remainder
-    if abs(quotient) >= (1 << 31):
-        cpu.overflow = True
-        return
-    cpu.regs.a[inst.a] = to_word(quotient)
-    cpu.regs.a[_next(inst.a)] = to_word(remainder)
-
-
-@opcode(0o43, "CXI")
-def compare_index_increment(cpu: "CPU", inst: Instruction) -> None:
-    """If (Ba) >= Y: CD outside, 0 -> Ba. If (Ba) < Y: CD within, (Ba)+1 -> Ba."""
-    operand = to_int(read_operand(cpu, inst))
-    if lower(cpu.regs.b[inst.a]) >= operand:
-        cpu.within_limits = False
-        cpu.regs.b[inst.a] &= ~0xFFFF & B_MASK
-    else:
-        cpu.within_limits = True
-        _increment_b(cpu, inst.a)
-
-
-@opcode(0o44, "C")
-def compare(cpu: "CPU", inst: Instruction) -> None:
-    """Compare (Aa) with Y, set the CD."""
-    cpu.set_signed_compare(to_int(cpu.regs.a[inst.a]), to_int(read_operand(cpu, inst)))
-
-
-@opcode(0o45, "CL")
-def compare_limits(cpu: "CPU", inst: Instruction) -> None:
-    """If (Aa+1) >= Y >= (Aa), set CD within."""
-    cpu.set_limits(
-        to_int(cpu.regs.a[inst.a]),
-        to_int(cpu.regs.a[_next(inst.a)]),
-        to_int(read_operand(cpu, inst)),
-    )
-
-
-@opcode(0o46, "CM")
-def compare_masked(cpu: "CPU", inst: Instruction) -> None:
-    """Compare (Aa+1) AND Y with (Aa), set the CD."""
-    cpu.set_compare(cpu.regs.a[_next(inst.a)] & read_operand(cpu, inst),
-                    cpu.regs.a[inst.a])
-
-
-@opcode(0o47, "CG")
-def compare_gated(cpu: "CPU", inst: Instruction) -> None:
-    """Compare |Y - (Aa)| to (Aa+1), set the CD."""
-    difference = _magnitude(sub(read_operand(cpu, inst), cpu.regs.a[inst.a]))
-    cpu.set_signed_compare(to_int(difference), to_int(cpu.regs.a[_next(inst.a)]))
-
-
-# ---------------------------------------------------------------------------
-# Page-1 Format II instructions (whole-word operands, no k field)
-
-
-def _word(cpu: "CPU", inst: Instruction) -> int:
-    return cpu.mem.read(effective_address(cpu, inst))
-
-
-@page1(0o14, "ALP")
-def add_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    operand = _word(cpu, inst)
-    cpu.regs.a[inst.a] = add(cpu.regs.a[inst.a], cpu.regs.a[inst.a] & operand)
-
-
-@page1(0o15, "LLP")
-def load_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    cpu.regs.a[inst.a] = _word(cpu, inst) & cpu.regs.a[inst.a]
-
-
-@page1(0o16, "NLP")
-def subtract_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    product = _word(cpu, inst) & cpu.regs.a[inst.a]
-    cpu.regs.a[_next(inst.a)] = sub(cpu.regs.a[_next(inst.a)], product)
-
-
-@page1(0o17, "LLPN")
-def load_logical_product_next(cpu: "CPU", inst: Instruction) -> None:
-    cpu.regs.a[_next(inst.a)] = _word(cpu, inst) & cpu.regs.a[inst.a]
-
-
-@page1(0o20, "CNT")
-def count_ones(cpu: "CPU", inst: Instruction) -> None:
-    cpu.regs.a[inst.a] = _word(cpu, inst).bit_count()
-
-
-@page1(0o22, "XR")
-def execute_remote(cpu: "CPU", inst: Instruction) -> None:
-    cpu.regs.p = inst.y
-
-
-@page1(0o23, "XRL")
-def execute_remote_lower(cpu: "CPU", inst: Instruction) -> None:
-    cpu.regs.p = lower(inst.y)
-
-
-@page1(0o24, "SLP")
-def store_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    value = cpu.regs.a[inst.a] & cpu.regs.a[_next(inst.a)]
-    cpu.mem.write(effective_address(cpu, inst), value)
-
-
-@page1(0o25, "SSUM")
-def store_sum(cpu: "CPU", inst: Instruction) -> None:
-    value = add(cpu.regs.a[inst.a], cpu.regs.a[_next(inst.a)])
-    cpu.mem.write(effective_address(cpu, inst), value)
-
-
-@page1(0o26, "SDIF")
-def store_difference(cpu: "CPU", inst: Instruction) -> None:
-    value = sub(cpu.regs.a[_next(inst.a)], cpu.regs.a[inst.a])
-    cpu.mem.write(effective_address(cpu, inst), value)
-
-
-@page1(0o27, "DS")
-def double_store_a(cpu: "CPU", inst: Instruction) -> None:
-    address = effective_address(cpu, inst)
-    cpu.mem.write(address, cpu.regs.a[_next(inst.a)])
-    cpu.mem.write(address + 1, cpu.regs.a[inst.a])
-
-
-def _replace_word(cpu: "CPU", inst: Instruction, compute: Callable[[int, int], int]) -> None:
-    address = effective_address(cpu, inst)
-    value = compute(cpu.regs.a[inst.a], cpu.mem.read(address)) & MASK
-    cpu.regs.a[inst.a] = value
-    cpu.mem.write(address, value)
-
-
-@page1(0o30, "ROR")
-def replace_inclusive_or(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: a | m)
-
-
-@page1(0o31, "RSC")
-def replace_selective_clear(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: a & ~m)
-
-
-@page1(0o32, "RMS")
-def replace_selective_substitute(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: (m & ~a) | (a & m))
-
-
-@page1(0o33, "RXOR")
-def replace_exclusive_or(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: a ^ m)
-
-
-@page1(0o34, "RALP")
-def replace_add_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: add(a, a & m))
-
-
-@page1(0o35, "RLP")
-def replace_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: a & m)
-
-
-@page1(0o36, "RNLP")
-def replace_subtract_logical_product(cpu: "CPU", inst: Instruction) -> None:
-    _replace_word(cpu, inst, lambda a, m: sub(a, a & m))
+            return f"{m} {reg}{inst.a}, {_sy_text(inst)}"
+        return f"{m} {reg}{inst.a}, {_address_text(inst)} k{inst.k}"
+    return f"{m} {reg}{inst.a}, {_address_text(inst)}"
+
+
+def disassemble_half(half: int) -> str:
+    inst = decode_half(half)
+    entry = lookup_half(inst) if is_half_opcode(inst.f) else None
+    if entry is None:
+        return f"DATA {half & 0xFFFF:06o}"
+    m = entry.mnemonic
+    if entry.fmt == "IV B":
+        if inst.m & 0b1000000:
+            source = ("A" if inst.m & 0b100000 else "B") + str((inst.m >> 1) & 7)
+        else:
+            source = str(inst.m & 0o77)
+        return f"{m} A{inst.a}, {source}"
+    if m == "HLB":
+        return "HNO" if inst.a == 0 and inst.b == 0 else f"HLB B{inst.a}, B{inst.b}"
+    if m == "HCB":
+        return f"HCB B{inst.a}, B{inst.b}"
+    if m in ("HSCT", "HSCI", "HLCT", "HLCI"):
+        return f"{m} A{inst.b}, CMR{inst.af4:o}"
+    if m in ("HSIM", "HSTC"):
+        return f"{m} IOC{inst.a}, A{inst.b}"
+    if m in ("HPI", "HAI", "HALT", "HWFI"):
+        return m
+    if m in ("HCP", "HDCP"):
+        return f"{m} A{inst.a}"
+    return f"{m} A{inst.a}, A{inst.b}"
+
+
+def disassemble(word: int) -> str:
+    """Disassemble one memory word (two halfwords if it holds Format IV)."""
+    word &= MASK
+    if is_half_opcode(word >> 26):
+        return f"{disassemble_half(word >> 16)} ; {disassemble_half(word & 0xFFFF)}"
+    return disassemble_word(word)

@@ -36,12 +36,23 @@ def is_zero(word: int) -> bool:
     return word == 0 or word == MASK
 
 
+def subtract_bits(a: int, b: int, bits: int) -> int:
+    """Ones' complement subtractive adder: a - b with end-around borrow.
+
+    A subtractive adder never produces -0 except for (-0) - (+0); in
+    particular x - x = +0 and x + (-x) = +0. This is assumed to match the
+    AN/UYK-7 arithmetic section (UNIVAC practice).
+    """
+    mask = (1 << bits) - 1
+    result = (a & mask) - (b & mask)
+    if result < 0:
+        result = (result - 1) & mask
+    return result
+
+
 def add(a: int, b: int) -> int:
-    """Ones' complement add with end-around carry."""
-    s = (a & MASK) + (b & MASK)
-    if s > MASK:
-        s = (s + 1) & MASK
-    return s
+    """Ones' complement add, done as a - (-b) on a subtractive adder."""
+    return subtract_bits(a, ~b, WORD_BITS)
 
 
 def negate(word: int) -> int:
@@ -49,7 +60,7 @@ def negate(word: int) -> int:
 
 
 def sub(a: int, b: int) -> int:
-    return add(a, negate(b))
+    return subtract_bits(a, b, WORD_BITS)
 
 
 def upper(word: int) -> int:

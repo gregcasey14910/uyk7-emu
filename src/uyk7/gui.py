@@ -128,8 +128,28 @@ class CPUWindow:
                    "RUNNING": lambda: self.running}
         self.panel = open_panel(self.root, lambda: self.cpu, on_change=self.refresh,
                                 actions=actions)
-        # once the main window has been drawn, raise the panel over it
-        self.root.after(400, self.panel.bring_to_front)
+        # once both windows have been drawn, lay them out side by side
+        self.root.after(400, self._place_side_by_side)
+
+    def _place_side_by_side(self) -> None:
+        """Put the panel at the left of the screen and the main window at the right,
+        narrowing the main window (down to its minimum width) so they don't overlap."""
+        panel = getattr(self, "panel", None)
+        if panel is None or not panel.winfo_exists():
+            return
+        root = self.root
+        root.update_idletasks()
+        gap, top = 12, 72                 # room for window borders, title bar and taskbar
+        screen_w = root.winfo_screenwidth()
+        panel_w, panel_h = panel.winfo_width(), panel.winfo_height()
+        main_w, main_h = root.winfo_width(), root.winfo_height()
+        min_w = root.minsize()[0]
+        room = screen_w - panel_w - gap
+        if main_w > room:
+            main_w = max(room, min_w)     # still overlaps if the screen is too narrow
+        panel.geometry(f"{panel_w}x{panel_h}+0+{top}")
+        root.geometry(f"{main_w}x{main_h}+{max(screen_w - main_w, 0)}+{top}")
+        panel.bring_to_front()
 
     def _build_layout(self) -> None:
         panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)

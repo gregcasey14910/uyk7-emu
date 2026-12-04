@@ -59,6 +59,7 @@ class CPUWindow:
         regs: list[tuple[str, int, int]] | None = None,
         basic_file: str | None = None,
         panel: bool = False,
+        cyd: bool = False,
     ) -> None:
         self.root = root
         self.cpu = cpu or CPU(Memory(GUI_MEMORY_WORDS))
@@ -112,14 +113,31 @@ class CPUWindow:
             self.basic_open(basic_file)
         if panel:
             self.open_panel()
+        if cyd:
+            self.start_cyd_link()
 
-    def open_panel(self) -> None:
-        """Open (or bring forward) the maintenance panel window."""
+    def start_cyd_link(self) -> None:
+        """Mirror the maintenance panel onto the toy's CYD screens (UDP, see uyk7.link).
+        The link needs the panel's widgets, so it keeps a hidden panel when none is open."""
+        from .link import PanelLink
+
+        def panel_for_link():
+            existing = getattr(self, "panel", None)
+            if existing is None or not existing.winfo_exists():
+                self.open_panel(show=False)
+            return self.panel
+
+        self.cyd_link = PanelLink(self.root, panel_for_link)
+
+    def open_panel(self, show: bool = True) -> None:
+        """Open (or bring forward) the maintenance panel window; show=False builds it
+        hidden (the CYD link uses it while the window is closed)."""
         from .panel import open_panel
 
         existing = getattr(self, "panel", None)
         if existing is not None and existing.winfo_exists():
-            existing.bring_to_front()
+            if show:
+                existing.bring_to_front()
             return
         actions = {("BASIC", "RUN"): self.basic_run, ("BASIC", "STEP"): self.basic_step,
                    ("UYK-7", "RUN"): self.run, ("UYK-7", "STEP"): self.step,
@@ -128,6 +146,9 @@ class CPUWindow:
                    "RUNNING": lambda: self.running}
         self.panel = open_panel(self.root, lambda: self.cpu, on_change=self.refresh,
                                 actions=actions)
+        if not show:
+            self.panel.withdraw()
+            return
         # once both windows have been drawn, lay them out side by side
         self.root.after(400, self._place_side_by_side)
 
@@ -990,10 +1011,11 @@ def main(
     regs: list[tuple[str, int, int]] | None = None,
     basic_file: str | None = None,
     panel: bool = False,
+    cyd: bool = False,
 ) -> None:
     root = tk.Tk()
     CPUWindow(root, blank=blank, deposits=deposits, regs=regs, basic_file=basic_file,
-              panel=panel)
+              panel=panel, cyd=cyd)
     root.mainloop()
 
 

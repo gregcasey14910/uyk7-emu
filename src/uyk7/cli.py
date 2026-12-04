@@ -41,13 +41,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="GUI: open a BASIC program and compile it into memory at 0")
     parser.add_argument("--panel", action="store_true",
                         help="GUI: also open the maintenance panel window")
+    parser.add_argument("--cyd", action="store_true",
+                        help="GUI: mirror the maintenance panel to the toy's CYD screens over Wi-Fi (UDP 47070/47071)")
     args = parser.parse_args(argv)
 
     if args.gui:
         from .gui import main as gui_main
 
         gui_main(blank=args.blank, deposits=args.deposit, regs=args.reg,
-                 basic_file=args.basic, panel=args.panel)
+                 basic_file=args.basic, panel=args.panel, cyd=args.cyd)
         return 0
 
     cpu = CPU()
